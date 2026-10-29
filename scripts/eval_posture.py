@@ -28,6 +28,7 @@ parser.add_argument("--repeats", type=int, default=8)
 parser.add_argument("--duration", type=float, default=10.0)
 parser.add_argument("--forward_speed", type=float, default=0.5)
 parser.add_argument("--turn_rate", type=float, default=0.8)
+parser.add_argument("--no_disturbances", action="store_true", help="Disable pushes and head forces.")
 parser.add_argument("--trace_out", type=str, default=None, help="Save per-step h, pitch, roll and base force.")
 parser.add_argument("--out", type=str, default=None, help="Defaults to <checkpoint dir>/eval_posture.json")
 add_launcher_args(parser)
@@ -81,6 +82,10 @@ def main():
     cmd_cfg.rel_standing_envs = 0.0
     cmd_cfg.rel_nominal_posture_envs = 0.0
     cmd_cfg.debug_vis = False
+    if args_cli.no_disturbances:
+        for name in ("push_robot", "head_push_resistance"):
+            if hasattr(env_cfg.events, name):
+                setattr(env_cfg.events, name, None)
     args_cli.device = env_cfg.sim.device
 
     with launch_simulation(env_cfg, args_cli):
