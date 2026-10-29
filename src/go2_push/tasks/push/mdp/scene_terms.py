@@ -32,13 +32,15 @@ def box_sizes(env: ManagerBasedEnv, sizes: Sequence[tuple[float, float, float]])
 
 
 class BoxGoalCommand(CommandTerm):
-    """Goal position (world frame) for the box. It is written by :func:`reset_box_and_goal`."""
+    """Goal pose (world position and yaw) for the box. It is written by :func:`reset_box_and_goal`."""
 
     cfg: BoxGoalCommandCfg
 
     def __init__(self, cfg: BoxGoalCommandCfg, env: ManagerBasedEnv):
         super().__init__(cfg, env)
         self.goal_w = torch.zeros(self.num_envs, 3, device=self.device)
+        self.goal_yaw = torch.zeros(self.num_envs, device=self.device)
+        self.box_size = box_sizes(env, cfg.sizes)
         self.metrics["box_goal_dist"] = torch.zeros(self.num_envs, device=self.device)
 
     @property
@@ -73,6 +75,8 @@ class BoxGoalCommand(CommandTerm):
 class BoxGoalCommandCfg(CommandTermCfg):
     class_type: type = BoxGoalCommand
     box_name: str = "box"
+    sizes: tuple = MISSING
+    """Box family, as in the scene (env i gets sizes[i % N])."""
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)
 
 
@@ -88,6 +92,7 @@ def reset_box_and_goal(
     rel_out_of_view: float,
     goal_distance: tuple[float, float],
     goal_bearing: tuple[float, float],
+    goal_yaw_offset: tuple[float, float] = (-math.pi, math.pi),
     command_name: str = "box_goal",
     robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     box_cfg: SceneEntityCfg = SceneEntityCfg("box"),
@@ -97,7 +102,8 @@ def reset_box_and_goal(
     The box is at ``box_distance`` from the robot with a bearing in ``box_bearing`` (robot yaw
     frame); with probability ``rel_out_of_view`` the bearing is anywhere in [-pi, pi] so the
     policy must turn to find it. The goal is ``goal_distance`` beyond the box, with
-    ``goal_bearing`` measured from the robot-to-box direction.
+    ``goal_bearing`` measured from the robot-to-box direction. The goal yaw is the box-to-goal
+    direction plus ``goal_yaw_offset`` (a small offset means "arrive aligned with the push").
     """
     robot, box = env.scene[robot_cfg.name], env.scene[box_cfg.name]
     dev = env.device
@@ -124,6 +130,7 @@ def reset_box_and_goal(
     term = env.command_manager.get_term(command_name)
     term.goal_w[env_ids, :2] = goal_xy
     term.goal_w[env_ids, 2] = env.scene.env_origins[env_ids, 2] + 0.01
+    term.goal_yaw[env_ids] = g_ang + u(goal_yaw_offset)
 
 
 # -- observations ----------------------------------------------------------------------------------

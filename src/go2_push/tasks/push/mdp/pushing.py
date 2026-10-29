@@ -1,0 +1,260 @@
+# Copyright (c) 2026, Gerardo Flores (RAPTOR Lab, TAMIU).
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Perception model, privileged observations, rewards and curriculum for box pushing."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+import torch
+
+import isaaclab.utils.math as math_utils
+from isaaclab.managers import ManagerTermBase, SceneEntityCfg
+
+from .scene_terms import box_goal_distance, box_sizes
+
+if TYPE_CHECKING:
+    from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
+
+
+def _robot_yaw_frame(env, robot_cfg=SceneEntityCfg("robot")):
+    robot = env.scene[robot_cfg.name]
+    return robot.data.root_pos_w.torch, math_utils.yaw_quat(robot.data.root_quat_w.torch)
+
+
+def _yaw(q: torch.Tensor) -> torch.Tensor:
+    return math_utils.euler_xyz_from_quat(q)[2]
+
+
+def wrap(a: torch.Tensor) -> torch.Tensor:
+    return torch.atan2(torch.sin(a), torch.cos(a))
+
+
+def box_yaw_error(env: ManagerBasedEnv, command_name: str = "box_goal", box_cfg=SceneEntityCfg("box")) -> torch.Tensor:
+    """Box-to-goal yaw error [rad] with the box symmetry: 180 deg (90 deg for square footprints)."""
+    box = env.scene[box_cfg.name]
+    goal_yaw = env.command_manager.get_term(command_name).goal_yaw
+    err = wrap(_yaw(box.data.root_quat_w.torch) - goal_yaw)
+    sizes = env.command_manager.get_term(command_name).box_size
+    period = torch.where((sizes[:, 0] - sizes[:, 1]).abs() < 1e-3, math.pi / 2, math.pi)
+    return torch.remainder(err + period / 2, period) - period / 2
+
+
+# -- perception ------------------------------------------------------------------------------------
+
+
+class perceived_box_pose(ManagerTermBase):
+    """Box pose as the robot's camera would report it.
+
+    Output: ``(x, y, cos dyaw, sin dyaw, visible, time_since_seen)`` in the robot yaw frame. While
+    the box is inside the horizontal field of view and range, the pose is measured with Gaussian
+    noise and a random 0-1 step (0-100 ms) delay. Outside, the last measured pose is kept in the
+    world frame (as odometry would propagate it) with a slow random-walk drift.
+    """
+
+    def __init__(self, cfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        n, dev = env.num_envs, env.device
+        self.last_seen_w = torch.zeros(n, 3, device=dev)  # x, y, yaw of the last measurement
+        self.prev_meas_w = torch.zeros(n, 3, device=dev)
+        self.time_since_seen = torch.full((n,), cfg.params.get("max_unseen_time", 3.0), device=dev)
+        self.initialized = torch.zeros(n, dtype=torch.bool, device=dev)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.initialized[ids] = False
+        self.time_since_seen[ids] = self.cfg.params.get("max_unseen_time", 3.0)
+
+    def __call__(
+        self,
+        env: ManagerBasedEnv,
+        half_fov: float = math.radians(60),
+        max_range: float = 3.0,
+        pos_noise: float = 0.02,
+        yaw_noise: float = math.radians(3),
+        delay_prob: float = 0.5,
+        drift_per_s: float = 0.02,
+        max_unseen_time: float = 3.0,
+        box_cfg: SceneEntityCfg = SceneEntityCfg("box"),
+    ) -> torch.Tensor:
+        box = env.scene[box_cfg.name]
+        pos, yaw_q = _robot_yaw_frame(env)
+        true_w = torch.cat([box.data.root_pos_w.torch[:, :2], _yaw(box.data.root_quat_w.torch).unsqueeze(1)], dim=1)
+        rel = math_utils.quat_apply_inverse(yaw_q, box.data.root_pos_w.torch - pos)
+        dist = rel[:, :2].norm(dim=1)
+        visible = (rel[:, 0] > 0.0) & (torch.atan2(rel[:, 1], rel[:, 0]).abs() < half_fov) & (dist < max_range)
+        # noisy measurement; with some probability the previous one (one step of latency)
+        meas = true_w.clone()
+        meas[:, :2] += pos_noise * torch.randn_like(meas[:, :2])
+        meas[:, 2] += yaw_noise * torch.randn_like(meas[:, 2])
+        late = (torch.rand_like(dist) < delay_prob) & self.initialized
+        reported = torch.where(late.unsqueeze(1), self.prev_meas_w, meas)
+        self.prev_meas_w = meas
+        # never-seen boxes start at their true pose (the episode starts after a quick look around)
+        fresh = ~self.initialized
+        self.last_seen_w = torch.where(fresh.unsqueeze(1), true_w, self.last_seen_w)
+        self.initialized[:] = True
+        self.last_seen_w = torch.where(visible.unsqueeze(1), reported, self.last_seen_w)
+        dt = env.step_dt
+        drift = drift_per_s * math.sqrt(dt) * torch.randn_like(self.last_seen_w[:, :2])
+        self.last_seen_w[:, :2] += drift * (~visible).unsqueeze(1)
+        self.time_since_seen = torch.where(visible, torch.zeros_like(dist), (self.time_since_seen + dt).clamp(max=max_unseen_time))
+        # express in the robot yaw frame
+        p = torch.cat([self.last_seen_w[:, :2], torch.zeros_like(dist).unsqueeze(1)], dim=1)
+        rel_m = math_utils.quat_apply_inverse(yaw_q, p - torch.cat([pos[:, :2], torch.zeros_like(dist).unsqueeze(1)], dim=1))
+        dyaw = wrap(self.last_seen_w[:, 2] - _yaw(yaw_q))
+        return torch.stack(
+            [rel_m[:, 0], rel_m[:, 1], torch.cos(dyaw), torch.sin(dyaw), visible.float(), self.time_since_seen / max_unseen_time],
+            dim=1,
+        )
+
+
+def goal_pose_in_robot_frame(env: ManagerBasedEnv, command_name: str = "box_goal") -> torch.Tensor:
+    """Goal ``(x, y, cos dyaw, sin dyaw)`` in the robot yaw frame (from the map and odometry)."""
+    pos, yaw_q = _robot_yaw_frame(env)
+    term = env.command_manager.get_term(command_name)
+    rel = math_utils.quat_apply_inverse(yaw_q, term.goal_w - pos)
+    dyaw = wrap(term.goal_yaw - _yaw(yaw_q))
+    return torch.stack([rel[:, 0], rel[:, 1], torch.cos(dyaw), torch.sin(dyaw)], dim=1)
+
+
+# -- privileged (critic) ---------------------------------------------------------------------------
+
+
+def box_state_privileged(env: ManagerBasedEnv, box_cfg=SceneEntityCfg("box")) -> torch.Tensor:
+    """True box pose and velocity in the robot yaw frame, mass, and plate contact force."""
+    box = env.scene[box_cfg.name]
+    pos, yaw_q = _robot_yaw_frame(env)
+    rel = math_utils.quat_apply_inverse(yaw_q, box.data.root_pos_w.torch - pos)
+    vel = math_utils.quat_apply_inverse(yaw_q, box.data.root_lin_vel_w.torch)
+    dyaw = wrap(_yaw(box.data.root_quat_w.torch) - _yaw(yaw_q))
+    mass = box.data.body_mass.torch.reshape(env.num_envs, -1)[:, :1]
+    force = env.scene["box_contact"].data.force_matrix_w.torch[:, 0, 0].norm(dim=-1, keepdim=True)
+    up_z = math_utils.quat_apply(box.data.root_quat_w.torch, torch.tensor([[0.0, 0.0, 1.0]], device=env.device).expand(env.num_envs, 3))[:, 2:]
+    return torch.cat(
+        [rel, torch.cos(dyaw).unsqueeze(1), torch.sin(dyaw).unsqueeze(1), vel[:, :2], box.data.root_ang_vel_w.torch[:, 2:],
+         mass, force / 50.0, up_z],
+        dim=1,
+    )
+
+
+# -- rewards ---------------------------------------------------------------------------------------
+
+
+class box_progress(ManagerTermBase):
+    """Decrease of the box-goal distance per second [m/s] (positive when moving toward the goal)."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.prev = box_goal_distance(env).clone()
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.prev[ids] = box_goal_distance(self._env)[ids]
+
+    def __call__(self, env, command_name: str = "box_goal", clip: float = 1.0):
+        d = box_goal_distance(env, command_name)
+        r = ((self.prev - d) / env.step_dt).clamp(-clip, clip)
+        self.prev = d.clone()
+        return r
+
+
+class robot_box_approach(ManagerTermBase):
+    """Decrease of the plate-to-box distance per second, only while the box is not yet at the plate."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.prev = self._dist(env).clone()
+
+    def _dist(self, env, plate_x: float = 0.38):
+        pos, yaw_q = _robot_yaw_frame(env)
+        fwd = math_utils.quat_apply(yaw_q, torch.tensor([[plate_x, 0.0, 0.0]], device=env.device).expand(env.num_envs, 3))
+        return (env.scene["box"].data.root_pos_w.torch[:, :2] - (pos + fwd)[:, :2]).norm(dim=1)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.prev[ids] = self._dist(self._env)[ids]
+
+    def __call__(self, env, near: float = 0.35, clip: float = 1.0):
+        d = self._dist(env)
+        r = ((self.prev - d) / env.step_dt).clamp(-clip, clip) * (self.prev > near)
+        self.prev = d.clone()
+        return r
+
+
+def box_centered_on_plate(env, std: float = 0.08, plate_x: float = 0.38, box_cfg=SceneEntityCfg("box")):
+    """While the box is at the plate, reward a small lateral offset of its center."""
+    box = env.scene[box_cfg.name]
+    pos, yaw_q = _robot_yaw_frame(env)
+    rel = math_utils.quat_apply_inverse(yaw_q, box.data.root_pos_w.torch - pos)
+    sizes = env.command_manager.get_term("box_goal").box_size
+    at_plate = (rel[:, 0] > plate_x) & (rel[:, 0] < plate_x + 0.5 * sizes[:, :2].max(dim=1).values + 0.1)
+    return torch.exp(-torch.square(rel[:, 1] / std)) * at_plate
+
+
+def success_bonus(env, time_bonus: float = 1.0) -> torch.Tensor:
+    """Lump bonus on success (1 + time_bonus * remaining episode fraction), undoing the dt scaling."""
+    succ = env.termination_manager.get_term("success").float()
+    remaining = 1.0 - env.episode_length_buf.float() / env.max_episode_length
+    return succ * (1.0 + time_bonus * remaining) / env.step_dt
+
+
+def box_head_contact(env) -> torch.Tensor:
+    """Box touching the camera head or the chin (filters 1 and 2 of the box contact sensor)."""
+    f = env.scene["box_contact"].data.force_matrix_w.torch[:, 0, 1:].norm(dim=-1)
+    return (f > 1.0).float().sum(dim=1)
+
+
+# -- terminations ----------------------------------------------------------------------------------
+
+
+def box_tipped(env, min_up_z: float = 0.7, box_cfg=SceneEntityCfg("box")) -> torch.Tensor:
+    box = env.scene[box_cfg.name]
+    up = math_utils.quat_apply(box.data.root_quat_w.torch, torch.tensor([[0.0, 0.0, 1.0]], device=env.device).expand(env.num_envs, 3))
+    return up[:, 2].abs() < min_up_z
+
+
+def box_at_goal(env, pos_threshold: float, yaw_threshold: float | None = None, command_name: str = "box_goal"):
+    """Success: box within ``pos_threshold`` of the goal (and within ``yaw_threshold`` if given)."""
+    ok = box_goal_distance(env, command_name) < pos_threshold
+    if yaw_threshold is not None:
+        ok &= box_yaw_error(env, command_name).abs() < yaw_threshold
+    return ok
+
+
+# -- curriculum ------------------------------------------------------------------------------------
+
+
+def goal_distance_curriculum(
+    env: ManagerBasedRLEnv,
+    env_ids,
+    event_name: str = "reset_box_and_goal",
+    start_max: float = 1.2,
+    end_max: float = 3.0,
+    start_out_of_view: float = 0.0,
+    end_out_of_view: float = 0.2,
+    promote_at: float = 0.6,
+    step: float = 0.1,
+):
+    """Grow the goal distance (and the out-of-view starts) when the recent success rate is high.
+
+    The success rate is an exponential average over finished episodes. Returns the current level
+    in [0, 1] for logging.
+    """
+    if not hasattr(env, "_goal_curriculum_level"):
+        env._goal_curriculum_level = 0.0
+        env._goal_curriculum_success = 0.0
+    if env_ids is None or isinstance(env_ids, slice) or len(env_ids) == 0:
+        return env._goal_curriculum_level
+    succ = env.termination_manager.get_term("success")[env_ids].float().mean().item()
+    env._goal_curriculum_success = 0.98 * env._goal_curriculum_success + 0.02 * succ
+    if env._goal_curriculum_success > promote_at and env._goal_curriculum_level < 1.0:
+        env._goal_curriculum_level = min(1.0, env._goal_curriculum_level + step)
+        env._goal_curriculum_success = 0.5 * promote_at
+    lvl = env._goal_curriculum_level
+    params = env.event_manager.get_term_cfg(event_name).params
+    params["goal_distance"] = (params["goal_distance"][0], start_max + lvl * (end_max - start_max))
+    params["rel_out_of_view"] = start_out_of_view + lvl * (end_out_of_view - start_out_of_view)
+    return lvl

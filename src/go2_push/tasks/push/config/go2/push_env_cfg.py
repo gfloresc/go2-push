@@ -14,6 +14,7 @@ import os
 import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObjectCfg
 from isaaclab.sensors import ContactSensorCfg
+from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
@@ -22,6 +23,7 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.sim import MultiAssetSpawnerCfg
 from isaaclab.utils import configclass
+from isaaclab.utils.noise import UniformNoiseCfg as Unoise
 
 from go2_push.tasks.locomotion.config.go2.flat_env_cfg import (  # noqa: F401
     GO2_POSTURE_LIMITS,
@@ -44,10 +46,28 @@ BOX_SIZES = [(dx, dy, dz) for dx in (0.15, 0.25, 0.35) for dy in (0.15, 0.25, 0.
 class PushObsCfg:
     @configclass
     class PolicyCfg(ObsGroup):
-        """Only quantities measurable on the real robot (the box/goal poses come from perception)."""
+        """Only what the real robot would have: the box from the camera (noise, delay, field of view),
+        the goal from the map and odometry, and proprioception. No box mass or friction."""
 
-        box_pose = ObsTerm(func=mdp.box_pose_in_robot_frame)
-        goal = ObsTerm(func=mdp.goal_in_robot_frame)
+        box = ObsTerm(func=mdp.perceived_box_pose)
+        goal = ObsTerm(func=mdp.goal_pose_in_robot_frame)
+        box_size = ObsTerm(func=mdp.box_size_obs, params={"sizes": BOX_SIZES})
+        base_lin_vel = ObsTerm(func=mdp.base_lin_vel, noise=Unoise(n_min=-0.1, n_max=0.1))
+        base_ang_vel = ObsTerm(func=mdp.base_ang_vel, noise=Unoise(n_min=-0.1, n_max=0.1))
+        projected_gravity = ObsTerm(func=mdp.projected_gravity, noise=Unoise(n_min=-0.03, n_max=0.03))
+        last_command = ObsTerm(func=mdp.last_action)
+
+        def __post_init__(self):
+            self.enable_corruption = True
+            self.concatenate_terms = True
+
+    @configclass
+    class CriticCfg(ObsGroup):
+        """Privileged: the true box state (pose, velocity, mass, plate force) plus the policy inputs."""
+
+        box_true = ObsTerm(func=mdp.box_state_privileged)
+        box = ObsTerm(func=mdp.perceived_box_pose)
+        goal = ObsTerm(func=mdp.goal_pose_in_robot_frame)
         box_size = ObsTerm(func=mdp.box_size_obs, params={"sizes": BOX_SIZES})
         base_lin_vel = ObsTerm(func=mdp.base_lin_vel)
         base_ang_vel = ObsTerm(func=mdp.base_ang_vel)
@@ -59,13 +79,26 @@ class PushObsCfg:
             self.concatenate_terms = True
 
     policy: PolicyCfg = PolicyCfg()
+    critic: CriticCfg = CriticCfg()
 
 
 @configclass
 class PushRewardsCfg:
-    """Placeholder for stage 2 (scene validation); the pushing reward is designed in stage 3."""
+    """Bring the box to the goal as fast as possible without losing it, tipping it or falling."""
 
-    box_goal_distance = RewTerm(func=mdp.box_goal_distance, weight=-0.1)
+    # task
+    box_progress = RewTerm(func=mdp.box_progress, weight=4.0)
+    success = RewTerm(func=mdp.success_bonus, weight=10.0, params={"time_bonus": 1.0})
+    time = RewTerm(func=mdp.is_alive, weight=-0.5)
+    # shaping
+    approach = RewTerm(func=mdp.robot_box_approach, weight=1.0)
+    centered = RewTerm(func=mdp.box_centered_on_plate, weight=0.5)
+    # penalties
+    failure = RewTerm(
+        func=mdp.is_terminated_term, weight=-200.0, params={"term_keys": ["bad_orientation", "base_too_low", "box_tipped"]}
+    )
+    head_contact = RewTerm(func=mdp.box_head_contact, weight=-2.0)
+    command_rate = RewTerm(func=mdp.action_rate_l2, weight=-0.05)
 
 
 @configclass
@@ -74,7 +107,14 @@ class PushTerminationsCfg:
     # contact-based termination would fire on plate-box contacts: use orientation and height
     bad_orientation = DoneTerm(func=mdp.bad_orientation, params={"limit_angle": math.radians(70)})
     base_too_low = DoneTerm(func=mdp.root_height_below_minimum, params={"minimum_height": 0.09})
-    success = DoneTerm(func=mdp.box_reached_goal, params={"threshold": 0.15})
+    box_tipped = DoneTerm(func=mdp.box_tipped)
+    # stage 3a: position only; stage 3b adds yaw_threshold
+    success = DoneTerm(func=mdp.box_at_goal, params={"pos_threshold": 0.15})
+
+
+@configclass
+class PushCurriculumCfg:
+    goal_distance = CurrTerm(func=mdp.goal_distance_curriculum)
 
 
 @configclass
@@ -88,6 +128,7 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
         self.observations = PushObsCfg()
         self.rewards = PushRewardsCfg()
         self.terminations = PushTerminationsCfg()
+        self.curriculum = PushCurriculumCfg()
 
         # timing: physics 200 Hz, locomotion 50 Hz, pushing policy 10 Hz (the inherited Isaac Lab
         # DC motor model applies actions every physics step, which the 50 Hz low-level loop needs)
@@ -145,7 +186,7 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
 
         # commands: only the box goal (the locomotion command is the action)
         self.commands.base_velocity = None
-        self.commands.box_goal = mdp.BoxGoalCommandCfg(debug_vis=True)
+        self.commands.box_goal = mdp.BoxGoalCommandCfg(sizes=BOX_SIZES, debug_vis=True)
 
         # events: locomotion-specific disturbances off; box randomization and placement
         self.events.head_push_resistance = None
@@ -174,9 +215,8 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
                 "sizes": BOX_SIZES,
                 "box_distance": (0.7, 1.5),
                 "box_bearing": (-math.radians(30), math.radians(30)),
-                "rel_out_of_view": 0.2,
-                "goal_distance": (1.0, 3.0),
+                "rel_out_of_view": 0.0,  # grown by the curriculum up to 0.2
+                "goal_distance": (0.8, 1.2),  # upper bound grown by the curriculum up to 3 m
                 "goal_bearing": (-math.radians(60), math.radians(60)),
             },
         )
-        self.curriculum.terrain_levels = None

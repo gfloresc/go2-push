@@ -1,0 +1,162 @@
+# Copyright (c) 2026, Gerardo Flores (RAPTOR Lab, TAMIU).
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Evaluate a pushing policy: one episode per robot at the final curriculum difficulty.
+
+Reports success, time to goal, final error, falls, tipped boxes and head contacts, overall and
+per box height and mass. ``--video`` records a follow-camera clip of env 0.
+
+.. code-block:: bash
+
+    uv run --extra rsl-rl python scripts/eval_push.py --checkpoint logs/rsl_rl/go2_push_flat/<run>/model_1499.pt
+"""
+
+import argparse
+import json
+import os
+import sys
+
+from isaaclab.app import add_launcher_args, launch_simulation
+
+parser = argparse.ArgumentParser(description="Evaluate a pushing policy.")
+parser.add_argument("--task", type=str, default="Go2Push-Push-Flat-v0")
+parser.add_argument("--checkpoint", type=str, required=True)
+parser.add_argument("--num_envs", type=int, default=540)
+parser.add_argument("--yaw_threshold_deg", type=float, default=None, help="Also require the goal yaw (stage 3b).")
+parser.add_argument("--video", type=str, default=None)
+parser.add_argument("--out", type=str, default=None)
+add_launcher_args(parser)
+args_cli, hydra_args = parser.parse_known_args()
+sys.argv = sys.argv[:1] + hydra_args
+
+import math
+
+import gymnasium as gym
+import numpy as np
+import torch
+
+import isaaclab.utils.math as math_utils
+
+import go2_push.tasks  # noqa: F401
+from go2_push.tasks.push.mdp import box_goal_distance, box_yaw_error
+from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
+from isaaclab_tasks.utils import resolve_task_config
+
+
+def main():
+    env_cfg, agent_cfg = resolve_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
+    env_cfg.scene.num_envs = args_cli.num_envs
+    # final curriculum difficulty, fixed
+    env_cfg.curriculum = None
+    ev = env_cfg.events.reset_box_and_goal.params
+    ev["goal_distance"], ev["rel_out_of_view"] = (0.8, 3.0), 0.2
+    if args_cli.yaw_threshold_deg is not None:
+        env_cfg.terminations.success.params["yaw_threshold"] = math.radians(args_cli.yaw_threshold_deg)
+    if args_cli.video:
+        from isaaclab_visualizers.newton.newton_visualizer_cfg import NewtonGLVisualizerCfg
+
+        env_cfg.sim.visualizer_cfgs = NewtonGLVisualizerCfg(headless=False, window_width=1280, window_height=720, focal_length=18.0)
+    args_cli.device = env_cfg.sim.device
+
+    with launch_simulation(env_cfg, args_cli):
+        agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, check_rsl_rl_version())
+        env = RslRlVecEnvWrapper(gym.make(args_cli.task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
+        runner = create_rsl_rl_runner(env, agent_cfg)
+        runner.load(args_cli.checkpoint)
+        policy = runner.get_inference_policy(device=env.unwrapped.device)
+        base = env.unwrapped
+        n, dev = base.num_envs, base.device
+        robot, box = base.scene["robot"], base.scene["box"]
+        term = base.termination_manager
+        box_contact = base.scene["box_contact"]
+        sizes = base.command_manager.get_term("box_goal").box_size
+        mass = box.data.body_mass.torch.reshape(n, -1)[:, 0].clone()
+        start_dist = box_goal_distance(base).clone()
+
+        done = torch.zeros(n, dtype=torch.bool, device=dev)
+        res = {k: torch.zeros(n, device=dev) for k in ["success", "fell", "tipped", "time", "final_dist", "final_yaw", "head"]}
+        frames, viz = [], None
+        if args_cli.video:
+            viz = next(v for v in base.sim.visualizers if hasattr(v, "render_rgb_array"))
+            cam = robot.data.root_pos_w.torch[0].cpu().numpy().copy()
+        act = base.action_manager.get_term("joint_pos")
+        cmd_sum = torch.zeros(5, device=dev)
+        cmd_sq = torch.zeros(5, device=dev)
+        cmd_n = 0
+        obs = env.get_observations()
+        with torch.inference_mode():
+            for step in range(int(base.max_episode_length)):
+                # metrics are read before the step so a reset does not overwrite them
+                dist, yaw_err = box_goal_distance(base), box_yaw_error(base).abs()
+                obs, _, dones, _ = env.step(policy(obs))
+                head = box_contact.data.force_matrix_w.torch[:, 0, 1:].norm(dim=-1).max(dim=1).values > 1.0
+                pushing = ~done & (box_contact.data.force_matrix_w.torch[:, 0, 0].norm(dim=-1) > 1.0)
+                if pushing.any():
+                    c = act.processed_actions[pushing]
+                    cmd_sum += c.sum(0)
+                    cmd_sq += (c * c).sum(0)
+                    cmd_n += int(pushing.sum())
+                res["head"] = torch.where(done, res["head"], torch.maximum(res["head"], head.float()))
+                ended = ~done & dones.bool()
+                for k, name in (("success", "success"), ("tipped", "box_tipped")):
+                    res[k] = torch.where(ended & term.get_term(name), torch.ones_like(dist), res[k])
+                fell = term.get_term("bad_orientation") | term.get_term("base_too_low")
+                res["fell"] = torch.where(ended & fell, torch.ones_like(dist), res["fell"])
+                res["time"] = torch.where(ended, torch.full_like(dist, (step + 1) * base.step_dt), res["time"])
+                res["final_dist"] = torch.where(ended, dist, res["final_dist"])
+                res["final_yaw"] = torch.where(ended, yaw_err, res["final_yaw"])
+                done |= ended
+                if viz is not None:
+                    pr = robot.data.root_pos_w.torch[0].cpu().numpy()
+                    cam = 0.9 * cam + 0.1 * pr
+                    look = cam + np.array([0.4, 0.0, -0.1])
+                    base.sim.set_camera_view(tuple(look + np.array([-1.3, -2.1, 1.2])), tuple(look))
+                    f = viz.render_rgb_array()
+                    if f is not None:
+                        frames.append(np.asarray(f)[..., :3])
+                    if bool(done[0]) and step > 20:
+                        viz = None
+                if bool(done.all()):
+                    break
+
+        s = res["success"] > 0
+        out = args_cli.out or os.path.join(os.path.dirname(os.path.abspath(args_cli.checkpoint)), "eval_push.json")
+        rows = [{"size": sizes[i].tolist(), "mass": float(mass[i]), "start_dist": float(start_dist[i]),
+                 **{k: float(v[i]) for k, v in res.items()}} for i in range(n)]
+        with open(out, "w") as f:
+            json.dump(rows, f, indent=1)
+
+        def line(sel, label):
+            ss = s & sel
+            speed = (start_dist[ss] / res["time"][ss]).mean() if ss.any() else float("nan")
+            return (f"[EVAL] {label:18s} n={int(sel.sum()):4d} | success {100 * s[sel].float().mean():5.1f}% | "
+                    f"time {res['time'][ss].mean():4.1f} s | box speed {speed:.2f} m/s | "
+                    f"falls {100 * res['fell'][sel].mean():.1f}% | tipped {100 * res['tipped'][sel].mean():.1f}% | "
+                    f"head contact {100 * res['head'][sel].mean():.1f}%")
+
+        print(line(torch.ones_like(s), "all"))
+        for hz in sorted(set(sizes[:, 2].tolist())):
+            print(line((sizes[:, 2] - hz).abs() < 1e-4, f"box height {hz:.2f}"))
+        for lo, hi in ((0.3, 1.0), (1.0, 2.0), (2.0, 3.01)):
+            print(line((mass >= lo) & (mass < hi), f"mass {lo:.1f}-{hi:.1f} kg"))
+        far = start_dist > 2.0
+        print(line(far, "goal > 2 m"))
+        fails = ~s & ~(res["fell"] > 0) & ~(res["tipped"] > 0)
+        print(f"[EVAL] other failures (time out): {100 * fails.float().mean():.1f}%, their final box-goal distance "
+              f"{res['final_dist'][fails].mean() if fails.any() else float('nan'):.2f} m")
+        if cmd_n:
+            m = cmd_sum / cmd_n
+            sd = (cmd_sq / cmd_n - m * m).clamp_min(0).sqrt()
+            print(f"[EVAL] commands while the plate pushes the box (mean +- std): vx {m[0]:.2f}+-{sd[0]:.2f} m/s, "
+                  f"vy {m[1]:+.2f}+-{sd[1]:.2f}, wz {m[2]:+.2f}+-{sd[2]:.2f} rad/s, h {m[3]:.3f}+-{sd[3]:.3f} m, "
+                  f"pitch {math.degrees(m[4]):+.1f}+-{math.degrees(sd[4]):.1f} deg (nose down > 0)")
+        if frames:
+            import imageio.v2 as imageio
+
+            imageio.mimwrite(args_cli.video, frames, fps=10, codec="libx264", quality=8, macro_block_size=8)
+            print(f"[EVAL] video {args_cli.video} ({len(frames)} frames)")
+        env.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -16,4 +16,8 @@ class Go2PushFlatPPORunnerCfg(Go2LocoFlatPPORunnerCfg):
         super().__post_init__()
         self.experiment_name = "go2_push_flat"
         self.num_steps_per_env = 32
-        self.max_iterations = 2000
+        self.max_iterations = 1500
+        self.obs_groups = {"actor": ["policy"], "critic": ["critic"]}
+        # 10 Hz decisions over 30 s episodes: longer horizon than locomotion
+        self.algorithm.gamma = 0.995
+        self.algorithm.entropy_coef = 0.005
