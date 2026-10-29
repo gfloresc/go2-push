@@ -15,3 +15,7 @@ class Go2LocoFlatPPORunnerCfg(UnitreeGo2FlatPPORunnerCfg):
     def __post_init__(self):
         super().__post_init__()
         self.experiment_name = "go2_loco_flat"
+        # posture commands make the task harder than plain velocity tracking
+        self.max_iterations = 1500
+        self.actor.hidden_dims = [256, 256, 128]
+        self.critic.hidden_dims = [256, 256, 128]

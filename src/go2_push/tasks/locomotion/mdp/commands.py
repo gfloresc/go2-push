@@ -1,0 +1,163 @@
+# Copyright (c) 2026, Gerardo Flores (RAPTOR Lab, TAMIU).
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Body command (vx, vy, wz, h, pitch) for the locomotion policy."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import MISSING
+from typing import TYPE_CHECKING
+
+import torch
+
+from isaaclab.envs.mdp import UniformVelocityCommand, UniformVelocityCommandCfg
+from isaaclab.utils import configclass, index_fill_
+
+if TYPE_CHECKING:
+    from isaaclab.envs import ManagerBasedEnv
+
+
+@configclass
+class PostureLimitsCfg:
+    """Sagittal-plane model of the reachable body posture (feet under the hips, flat ground).
+
+    Each hip-to-foot leg length must stay inside ``[leg_min, leg_max]`` and the trunk box must
+    stay above the ground by ``ground_clearance``. The margins are already included in the
+    values given here.
+    """
+
+    hip_x: float = MISSING
+    """Longitudinal hip offset from the base origin [m]."""
+    hip_z: float = MISSING
+    """Vertical hip offset from the base origin [m]."""
+    foot_radius: float = MISSING
+    """Foot sphere radius [m]."""
+    leg_min: float = MISSING
+    """Shortest allowed hip-to-foot-center distance [m]."""
+    leg_max: float = MISSING
+    """Longest allowed hip-to-foot-center distance [m]."""
+    trunk_half_length: float = MISSING
+    """Half length of the trunk collision box [m]."""
+    trunk_half_height: float = MISSING
+    """Half height of the trunk collision box [m]."""
+    ground_clearance: float = MISSING
+    """Minimum trunk-to-ground distance [m]."""
+
+
+def posture_slack(h: torch.Tensor, pitch: torch.Tensor, limits: PostureLimitsCfg) -> torch.Tensor:
+    """Distance [m] from a posture (base height, pitch) to the reachable-set boundary.
+
+    Negative values are unreachable. Pitch is positive nose-down.
+    """
+    s, c = torch.sin(pitch), torch.cos(pitch)
+    slack = []
+    for x in (limits.hip_x, -limits.hip_x):
+        leg = h - x * s + limits.hip_z * c - limits.foot_radius
+        slack += [leg - limits.leg_min, limits.leg_max - leg]
+    for x in (limits.trunk_half_length, -limits.trunk_half_length):
+        slack.append(h - x * s - limits.trunk_half_height * c - limits.ground_clearance)
+    return torch.stack(slack, dim=-1).min(dim=-1).values
+
+
+class PostureVelocityCommand(UniformVelocityCommand):
+    """Velocity command extended with a body posture: ``(vx, vy, wz, h, pitch)`` in the base frame.
+
+    The posture is sampled uniformly over the reachable set described by
+    :class:`PostureLimitsCfg`. Near the boundary the legs have no travel left to step, so the
+    sampled velocities are scaled down with the posture slack.
+    """
+
+    cfg: PostureVelocityCommandCfg
+
+    def __init__(self, cfg: PostureVelocityCommandCfg, env: ManagerBasedEnv):
+        cfg.element_names = cfg.element_names or ["lin_vel_x", "lin_vel_y", "ang_vel_z", "base_height", "base_pitch"]
+        super().__init__(cfg, env)
+        self.command_b = torch.zeros(self.num_envs, 5, device=self.device)
+        # the parent class writes velocities through this view
+        self.vel_command_b = self.command_b[:, :3]
+        self.command_b[:, 3] = cfg.nominal_height
+        self.metrics["error_height"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["error_pitch"] = torch.zeros(self.num_envs, device=self.device)
+        self._error_h_sum = torch.zeros(self.num_envs, device=self.device)
+        self._error_pitch_sum = torch.zeros(self.num_envs, device=self.device)
+
+    @property
+    def command(self) -> torch.Tensor:
+        """The desired ``(vx, vy, wz, h, pitch)`` command. Shape is (num_envs, 5)."""
+        return self.command_b
+
+    def _update_metrics(self):
+        super()._update_metrics()
+        self._error_h_sum += torch.abs(self.command_b[:, 3] - self.robot.data.root_pos_w.torch[:, 2])
+        self._error_pitch_sum += torch.abs(self.command_b[:, 4] - base_pitch(self.robot))
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, torch.Tensor]:
+        ids = slice(None) if env_ids is None else env_ids
+        denom = self._step_count[ids].clamp_min(1.0)
+        self.metrics["error_height"][ids] = self._error_h_sum[ids] / denom
+        self.metrics["error_pitch"][ids] = self._error_pitch_sum[ids] / denom
+        index_fill_(self._error_h_sum, ids, 0.0)
+        index_fill_(self._error_pitch_sum, ids, 0.0)
+        return super().reset(env_ids)
+
+    def _resample_command(self, env_ids: Sequence[int]):
+        super()._resample_command(env_ids)
+        n = self.command_b[env_ids].shape[0]
+        h_rng, p_rng = self.cfg.ranges.base_height, self.cfg.ranges.base_pitch
+        h = torch.full((n,), self.cfg.nominal_height, device=self.device)
+        pitch = torch.zeros(n, device=self.device)
+        # rejection sampling: uniform over the reachable set
+        pending = torch.ones(n, dtype=torch.bool, device=self.device)
+        for _ in range(self.cfg.max_sampling_tries):
+            h_try = torch.empty(n, device=self.device).uniform_(*h_rng)
+            p_try = torch.empty(n, device=self.device).uniform_(*p_rng)
+            ok = pending & (posture_slack(h_try, p_try, self.cfg.limits) >= 0.0)
+            h = torch.where(ok, h_try, h)
+            pitch = torch.where(ok, p_try, pitch)
+            pending &= ~ok
+        # a fraction of the commands keep the nominal posture
+        nominal = torch.rand(n, device=self.device) < self.cfg.rel_nominal_posture_envs
+        h = torch.where(nominal, torch.full_like(h, self.cfg.nominal_height), h)
+        pitch = torch.where(nominal, torch.zeros_like(pitch), pitch)
+        # scale velocities down near the boundary of the reachable set
+        scale = (posture_slack(h, pitch, self.cfg.limits) / self.cfg.full_speed_slack).clamp(0.0, 1.0)
+        vel = self.command_b[env_ids, :3]
+        vel[:, :2] *= scale.unsqueeze(1)
+        vel[:, 2] *= self.cfg.min_yaw_scale + (1.0 - self.cfg.min_yaw_scale) * scale
+        self.command_b[env_ids, :3] = vel
+        self.command_b[env_ids, 3] = h
+        self.command_b[env_ids, 4] = pitch
+
+
+def base_pitch(robot) -> torch.Tensor:
+    """Base pitch [rad] from the projected gravity, positive nose-down (as an IMU would report)."""
+    return torch.asin(robot.data.projected_gravity_b.torch[:, 0].clamp(-1.0, 1.0))
+
+
+@configclass
+class PostureVelocityCommandCfg(UniformVelocityCommandCfg):
+    """Configuration for :class:`PostureVelocityCommand`."""
+
+    class_type: type = PostureVelocityCommand
+
+    @configclass
+    class Ranges(UniformVelocityCommandCfg.Ranges):
+        """Sampling bounds. The posture is further restricted to the reachable set."""
+
+        base_height: tuple[float, float] = MISSING
+        """Bounding range for the base height command [m]."""
+        base_pitch: tuple[float, float] = MISSING
+        """Bounding range for the pitch command [rad], positive nose-down."""
+
+    ranges: Ranges = MISSING
+    limits: PostureLimitsCfg = MISSING
+    nominal_height: float = MISSING
+    """Base height of the nominal standing posture [m]."""
+    rel_nominal_posture_envs: float = 0.15
+    """Probability of commanding the nominal posture."""
+    full_speed_slack: float = 0.04
+    """Posture slack [m] above which the full velocity range is allowed."""
+    min_yaw_scale: float = 0.3
+    """Fraction of the yaw-rate range kept at the reachable-set boundary."""
+    max_sampling_tries: int = 20
