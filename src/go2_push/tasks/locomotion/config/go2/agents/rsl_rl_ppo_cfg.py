@@ -19,3 +19,14 @@ class Go2LocoFlatPPORunnerCfg(UnitreeGo2FlatPPORunnerCfg):
         self.max_iterations = 1500
         self.actor.hidden_dims = [256, 256, 128]
         self.critic.hidden_dims = [256, 256, 128]
+
+
+@configclass
+class Go2LocoFlatRealPPORunnerCfg(Go2LocoFlatPPORunnerCfg):
+    """PPO runner for the sim-to-real variant (asymmetric actor-critic)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "go2_loco_flat_real"
+        self.max_iterations = 3000
+        self.obs_groups = {"actor": ["policy"], "critic": ["critic"]}

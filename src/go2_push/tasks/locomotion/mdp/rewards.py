@@ -39,3 +39,19 @@ def base_roll_l2(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntity
     """Penalize base roll (lateral component of the projected gravity); pitch is commanded."""
     asset = env.scene[asset_cfg.name]
     return torch.square(asset.data.projected_gravity_b.torch[:, 1])
+
+
+def feet_air_when_still(
+    env: ManagerBasedRLEnv, command_name: str, sensor_cfg: SceneEntityCfg, threshold: float = 0.05
+) -> torch.Tensor:
+    """Penalize feet off the ground while the velocity command is (near) zero.
+
+    Without it the policy keeps trotting in place, which is where it loses its lateral balance.
+    Posture changes are still possible with all feet on the ground.
+    """
+    contact_sensor = env.scene.sensors[sensor_cfg.name]
+    forces = contact_sensor.data.net_normal_forces_w_history.torch[:, :, sensor_cfg.body_ids, :]
+    in_air = forces.norm(dim=-1).max(dim=1)[0] < 1.0
+    command = env.command_manager.get_command(command_name)
+    still = (torch.linalg.norm(command[:, :2], dim=1) < threshold) & (command[:, 2].abs() < threshold)
+    return in_air.float().sum(dim=1) * still

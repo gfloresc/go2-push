@@ -4,11 +4,15 @@
 """Go2 flat-ground locomotion environment tracking (vx, vy, wz, h, pitch).
 
 Built on Isaac Lab's ``Isaac-Velocity-Flat-UnitreeGo2`` (stage 1a baseline). Stage 1b adds the
-posture command over the full reachable set of the robot.
+posture command over the full reachable set of the robot; stage 1c reinforces nose-down
+(pushing) commands and adds :class:`Go2LocoFlatRealEnvCfg`, the sim-to-real variant.
 """
 
 import math
 
+from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
+from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
@@ -55,6 +59,13 @@ class Go2LocoFlatEnvCfg(UnitreeGo2FlatEnvCfg):
                 base_height=(0.10, 0.40),
                 base_pitch=(-0.8, 0.8),
             ),
+            # pushing: nose-down (the plate on the head goes down to the object), walk forward or turn
+            push_ranges=mdp.PostureVelocityCommandCfg.PushRanges(
+                lin_vel_x=(0.0, 0.6),
+                lin_vel_y=(-0.2, 0.2),
+                ang_vel_z=(-1.0, 1.0),
+                base_pitch=(math.radians(5), math.radians(30)),
+            ),
             limits=GO2_POSTURE_LIMITS,
             nominal_height=GO2_NOMINAL_HEIGHT,
         )
@@ -74,6 +85,13 @@ class Go2LocoFlatEnvCfg(UnitreeGo2FlatEnvCfg):
             weight=-1.0,
             params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_(hip|thigh|calf)"), "threshold": 1.0},
         )
+        # falls: an explicit penalty, and no stepping in place when asked to stand still
+        self.rewards.termination_penalty = RewTerm(func=mdp.is_terminated, weight=-200.0)
+        self.rewards.feet_air_when_still = RewTerm(
+            func=mdp.feet_air_when_still,
+            weight=-0.5,
+            params={"command_name": "base_velocity", "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot")},
+        )
         self.rewards.feet_slide = RewTerm(
             func=mdp.feet_slide,
             weight=-0.1,
@@ -81,4 +99,85 @@ class Go2LocoFlatEnvCfg(UnitreeGo2FlatEnvCfg):
                 "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
                 "asset_cfg": SceneEntityCfg("robot", body_names=".*_foot"),
             },
+        )
+
+
+@configclass
+class CriticObsCfg(ObsGroup):
+    """Privileged critic observations: noiseless, with the base velocity and height.
+
+    The actor only gets what the Go2 EDU measures in low-level mode (IMU, joint encoders).
+    """
+
+    base_lin_vel = ObsTerm(func=mdp.base_lin_vel)
+    base_ang_vel = ObsTerm(func=mdp.base_ang_vel)
+    projected_gravity = ObsTerm(func=mdp.projected_gravity)
+    velocity_commands = ObsTerm(func=mdp.generated_commands, params={"command_name": "base_velocity"})
+    joint_pos = ObsTerm(func=mdp.joint_pos_rel)
+    joint_vel = ObsTerm(func=mdp.joint_vel_rel)
+    actions = ObsTerm(func=mdp.last_action)
+    base_height = ObsTerm(func=mdp.base_pos_z)
+
+    def __post_init__(self):
+        self.enable_corruption = False
+        self.concatenate_terms = True
+
+
+@configclass
+class Go2LocoFlatRealEnvCfg(Go2LocoFlatEnvCfg):
+    """Sim-to-real variant: measurable actor observations, randomized dynamics, delay, pushes and
+    a sustained head force that emulates the resistance of a pushed object."""
+
+    def __post_init__(self):
+        super().__post_init__()
+
+        # observations: no base linear velocity for the actor (not measured on the EDU)
+        self.observations.policy.base_lin_vel = None
+        self.observations.critic = CriticObsCfg()
+
+        # actions: 0-20 ms command latency (0-4 physics steps of 5 ms)
+        self.actions.joint_pos = mdp.DelayedJointPositionActionCfg(
+            asset_name="robot", joint_names=[".*"], scale=0.25, use_default_offset=True, min_delay=0, max_delay=4
+        )
+
+        # dynamics randomization
+        self.events.physics_material.params["static_friction_range"] = (0.3, 1.25)
+        self.events.physics_material.params["dynamic_friction_range"] = (0.25, 1.0)
+        self.events.add_base_mass.params = {
+            "asset_cfg": SceneEntityCfg("robot", body_names="base"),
+            "mass_distribution_params": (-1.0, 2.5),
+            "operation": "add",
+        }
+        self.events.actuator_gains = EventTerm(
+            func=mdp.randomize_actuator_gains,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("robot", joint_names=".*"),
+                "stiffness_distribution_params": (0.8, 1.2),
+                "damping_distribution_params": (0.8, 1.2),
+                "operation": "scale",
+            },
+        )
+        # resistance of a pushed object on the head plate (up to a 3 kg box with friction 0.6)
+        self.events.head_push_resistance = EventTerm(
+            func=mdp.head_push_resistance,
+            mode="interval",
+            interval_range_s=(2.0, 5.0),
+            params={
+                "command_name": "base_velocity",
+                "force_range": (0.0, 20.0),
+                "lateral_ratio": 0.3,
+                "contact_x": 0.30,
+                "contact_z_range": (-0.03, 0.08),
+                "active_prob_nose_down": 0.7,
+                "active_prob_other": 0.25,
+                "asset_cfg": SceneEntityCfg("robot", body_names="base"),
+            },
+        )
+        # pushes every 5-10 s
+        self.events.push_robot = EventTerm(
+            func=mdp.push_by_setting_velocity,
+            mode="interval",
+            interval_range_s=(5.0, 10.0),
+            params={"velocity_range": {"x": (-0.5, 0.5), "y": (-0.5, 0.5)}},
         )

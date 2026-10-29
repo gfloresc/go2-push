@@ -3,8 +3,9 @@
 
 """Evaluate a locomotion policy over a grid of fixed (h, pitch) postures.
 
-For every reachable posture of the grid it runs ``--repeats`` robots standing still and the
-same number walking forward (vx = 0.5 m/s, scaled by the posture slack as in training). The
+For every reachable posture of the grid it runs ``--repeats`` robots standing still, walking
+forward (vx = 0.5 m/s) and turning in place (wz = 0.8 rad/s), scaled by the posture slack as in
+training. The
 command is held fixed for ``--duration`` seconds; tracking errors are averaged over the second
 half, and any non-timeout termination counts as a fall.
 
@@ -26,6 +27,8 @@ parser.add_argument("--checkpoint", type=str, required=True)
 parser.add_argument("--repeats", type=int, default=8)
 parser.add_argument("--duration", type=float, default=10.0)
 parser.add_argument("--forward_speed", type=float, default=0.5)
+parser.add_argument("--turn_rate", type=float, default=0.8)
+parser.add_argument("--trace_out", type=str, default=None, help="Save per-step h, pitch, roll and base force.")
 parser.add_argument("--out", type=str, default=None, help="Defaults to <checkpoint dir>/eval_posture.json")
 add_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -46,6 +49,9 @@ from isaaclab_rl.rsl_rl import (
 from isaaclab_tasks.utils import resolve_task_config
 
 
+MODES = ["stand", "walk", "turn"]
+
+
 def build_grid(cmd_cfg) -> torch.Tensor:
     """Rows of (vx, vy, wz, h, pitch) for every reachable grid posture, standing and walking."""
     hs = torch.arange(0.14, 0.381, 0.02)
@@ -55,9 +61,13 @@ def build_grid(cmd_cfg) -> torch.Tensor:
     slack = posture_slack(h, p, cmd_cfg.limits)
     h, p, slack = h[slack >= 0], p[slack >= 0], slack[slack >= 0]
     scale = (slack / cmd_cfg.full_speed_slack).clamp(0.0, 1.0)
-    rows = []
-    for vx in (torch.zeros_like(h), args_cli.forward_speed * scale):
-        rows.append(torch.stack([vx, torch.zeros_like(h), torch.zeros_like(h), h, p], dim=1))
+    zero = torch.zeros_like(h)
+    yaw = args_cli.turn_rate * (cmd_cfg.min_yaw_scale + (1.0 - cmd_cfg.min_yaw_scale) * scale)
+    rows = [
+        torch.stack([zero, zero, zero, h, p], dim=1),  # stand
+        torch.stack([args_cli.forward_speed * scale, zero, zero, h, p], dim=1),  # walk forward
+        torch.stack([zero, zero, yaw, h, p], dim=1),  # turn in place
+    ]
     return torch.cat(rows).repeat_interleave(args_cli.repeats, dim=0)
 
 
@@ -87,6 +97,13 @@ def main():
         n, steps = target.shape[0], int(args_cli.duration / base.step_dt)
         fell = torch.zeros(n, dtype=torch.bool, device=base.device)
         fall_time = torch.full((n,), -1.0, device=base.device)
+        # state one step before each fall (the env resets inside step())
+        contacts = base.scene["contact_forces"]
+        foot_mask = torch.tensor(["foot" in b for b in contacts.body_names], device=base.device)
+        prev_gravity = robot.data.projected_gravity_b.torch.clone()
+        prev_touch = torch.zeros(n, len(contacts.body_names), dtype=torch.bool, device=base.device)
+        fall_info = {}
+        trace = torch.zeros(steps, n, 4, device=base.device)  # h, pitch, roll, base contact force
         err = {k: torch.zeros(n, device=base.device) for k in ["vx", "wz", "h", "pitch"]}
         count = 0
 
@@ -97,8 +114,22 @@ def main():
                 obs, _, dones, _ = env.step(policy(obs))
                 new_fall = base.termination_manager.terminated & ~fell
                 fall_time[new_fall] = (step + 1) * base.step_dt
+                for i in new_fall.nonzero().flatten().tolist():
+                    g = prev_gravity[i]
+                    fall_info[i] = {
+                        "roll_deg": round(float(torch.rad2deg(torch.asin(-g[1].clamp(-1, 1)))), 1),
+                        "pitch_deg": round(float(torch.rad2deg(torch.asin(g[0].clamp(-1, 1)))), 1),
+                        "touching": [b for b, t in zip(contacts.body_names, prev_touch[i] & ~foot_mask) if t],
+                    }
                 fell |= new_fall
                 term.command_b[:] = target
+                prev_gravity = robot.data.projected_gravity_b.torch.clone()
+                prev_touch = contacts.data.net_forces_w.torch.norm(dim=-1) > 1.0
+                g = robot.data.projected_gravity_b.torch
+                trace[step, :, 0] = robot.data.root_pos_w.torch[:, 2]
+                trace[step, :, 1] = torch.asin(g[:, 0].clamp(-1, 1))
+                trace[step, :, 2] = torch.asin(-g[:, 1].clamp(-1, 1))
+                trace[step, :, 3] = contacts.data.net_forces_w.torch[:, contacts.body_names.index("base")].norm(dim=-1)
                 if step >= steps // 2:
                     err["vx"] += (robot.data.root_lin_vel_b.torch[:, 0] - target[:, 0]).abs()
                     err["wz"] += (robot.data.root_ang_vel_b.torch[:, 2] - target[:, 2]).abs()
@@ -111,12 +142,13 @@ def main():
             sl = slice(i, i + args_cli.repeats)
             ok = ~fell[sl]
             row = {
-                "mode": "walk" if i >= n // 2 else "stand",
+                "mode": MODES[3 * i // n],
                 "vx_cmd": float(target[i, 0]),
                 "h_cmd": float(target[i, 3]),
                 "pitch_cmd": float(target[i, 4]),
                 "fall_rate": float(fell[sl].float().mean()),
                 "fall_times": [round(float(t), 2) for t in fall_time[sl][fell[sl]]],
+                "falls": [fall_info[j] for j in range(i, i + args_cli.repeats) if j in fall_info],
             }
             for k, v in err.items():
                 row[f"err_{k}"] = float((v[sl][ok] / count).mean()) if ok.any() else None
@@ -134,8 +166,11 @@ def main():
                 f"|e_vx| {mean('err_vx'):.3f} m/s | |e_wz| {mean('err_wz'):.3f} rad/s"
             )
 
-        print(f"[EVAL] standing: {summary(lambda r: r['mode'] == 'stand')}")
-        print(f"[EVAL] walking : {summary(lambda r: r['mode'] == 'walk')}")
+        for mode in MODES:
+            print(f"[EVAL] {mode:5s} all       : {summary(lambda r, m=mode: r['mode'] == m)}")
+            print(f"[EVAL] {mode:5s} nose-down : {summary(lambda r, m=mode: r['mode'] == m and r['pitch_cmd'] > 0.08)}")
+        if args_cli.trace_out:
+            torch.save({"trace": trace.cpu(), "fall_time": fall_time.cpu(), "target": target.cpu(), "dt": base.step_dt}, args_cli.trace_out)
         times = fall_time[fell]
         print(f"[EVAL] falls: {len(times)} of {n} robots, {int((times < 2.0).sum())} within the first 2 s")
         print(f"[EVAL] saved {out}")

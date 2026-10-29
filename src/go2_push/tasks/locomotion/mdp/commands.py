@@ -107,22 +107,38 @@ class PostureVelocityCommand(UniformVelocityCommand):
         h_rng, p_rng = self.cfg.ranges.base_height, self.cfg.ranges.base_pitch
         h = torch.full((n,), self.cfg.nominal_height, device=self.device)
         pitch = torch.zeros(n, device=self.device)
+        # pushing commands: nose-down posture with forward motion or turning in place
+        push = torch.rand(n, device=self.device) < self.cfg.rel_push_envs
+        p_lo = torch.where(push, self.cfg.push_ranges.base_pitch[0], p_rng[0])
+        p_hi = torch.where(push, self.cfg.push_ranges.base_pitch[1], p_rng[1])
         # rejection sampling: uniform over the reachable set
         pending = torch.ones(n, dtype=torch.bool, device=self.device)
         for _ in range(self.cfg.max_sampling_tries):
             h_try = torch.empty(n, device=self.device).uniform_(*h_rng)
-            p_try = torch.empty(n, device=self.device).uniform_(*p_rng)
+            p_try = p_lo + (p_hi - p_lo) * torch.rand(n, device=self.device)
             ok = pending & (posture_slack(h_try, p_try, self.cfg.limits) >= 0.0)
             h = torch.where(ok, h_try, h)
             pitch = torch.where(ok, p_try, pitch)
             pending &= ~ok
-        # a fraction of the commands keep the nominal posture
-        nominal = torch.rand(n, device=self.device) < self.cfg.rel_nominal_posture_envs
+        # a fraction of the other commands keep the nominal posture
+        nominal = ~push & (torch.rand(n, device=self.device) < self.cfg.rel_nominal_posture_envs)
         h = torch.where(nominal, torch.full_like(h, self.cfg.nominal_height), h)
         pitch = torch.where(nominal, torch.zeros_like(pitch), pitch)
+        vel = self.command_b[env_ids, :3]
+        pr = self.cfg.push_ranges
+        push_vel = torch.stack(
+            [
+                torch.empty(n, device=self.device).uniform_(*pr.lin_vel_x),
+                torch.empty(n, device=self.device).uniform_(*pr.lin_vel_y),
+                torch.empty(n, device=self.device).uniform_(*pr.ang_vel_z),
+            ],
+            dim=1,
+        )
+        turn_in_place = torch.rand(n, device=self.device) < self.cfg.rel_turn_in_place
+        push_vel[:, :2] *= (~turn_in_place).unsqueeze(1)
+        vel = torch.where(push.unsqueeze(1), push_vel, vel)
         # scale velocities down near the boundary of the reachable set
         scale = (posture_slack(h, pitch, self.cfg.limits) / self.cfg.full_speed_slack).clamp(0.0, 1.0)
-        vel = self.command_b[env_ids, :3]
         vel[:, :2] *= scale.unsqueeze(1)
         vel[:, 2] *= self.cfg.min_yaw_scale + (1.0 - self.cfg.min_yaw_scale) * scale
         self.command_b[env_ids, :3] = vel
@@ -150,13 +166,28 @@ class PostureVelocityCommandCfg(UniformVelocityCommandCfg):
         base_pitch: tuple[float, float] = MISSING
         """Bounding range for the pitch command [rad], positive nose-down."""
 
+    @configclass
+    class PushRanges:
+        """Command ranges used for pushing (nose-down) commands."""
+
+        lin_vel_x: tuple[float, float] = MISSING
+        lin_vel_y: tuple[float, float] = MISSING
+        ang_vel_z: tuple[float, float] = MISSING
+        base_pitch: tuple[float, float] = MISSING
+        """Pitch range [rad], positive nose-down; height is sampled over the reachable set."""
+
     ranges: Ranges = MISSING
+    push_ranges: PushRanges = MISSING
+    rel_push_envs: float = 0.4
+    """Probability of a pushing command (nose-down posture, forward motion or turning)."""
+    rel_turn_in_place: float = 0.3
+    """Within pushing commands, probability of turning in place (zero linear velocity)."""
     limits: PostureLimitsCfg = MISSING
     nominal_height: float = MISSING
     """Base height of the nominal standing posture [m]."""
     rel_nominal_posture_envs: float = 0.15
     """Probability of commanding the nominal posture."""
-    full_speed_slack: float = 0.04
+    full_speed_slack: float = 0.025
     """Posture slack [m] above which the full velocity range is allowed."""
     min_yaw_scale: float = 0.3
     """Fraction of the yaw-rate range kept at the reachable-set boundary."""
