@@ -32,9 +32,10 @@ parser.add_argument("--no_disturbances", action="store_true", help="Disable push
 parser.add_argument("--trace_out", type=str, default=None, help="Save per-step h, pitch, roll and base force.")
 parser.add_argument("--out", type=str, default=None, help="Defaults to <checkpoint dir>/eval_posture.json")
 add_launcher_args(parser)
-args_cli = parser.parse_args()
-# the task config resolver runs Hydra, which parses sys.argv again
-sys.argv = sys.argv[:1]
+args_cli, hydra_args = parser.parse_known_args()
+# the task config resolver runs Hydra, which parses sys.argv again: pass it only the overrides
+# (e.g. ``physics=ovphysx``)
+sys.argv = sys.argv[:1] + hydra_args
 
 import gymnasium as gym
 import torch
@@ -98,6 +99,7 @@ def main():
         base = env.unwrapped
         term = base.command_manager.get_term("base_velocity")
         robot = base.scene["robot"]
+        print(f"[EVAL] joint order: {robot.joint_names}")
         target = grid.to(base.device)
         n, steps = target.shape[0], int(args_cli.duration / base.step_dt)
         fell = torch.zeros(n, dtype=torch.bool, device=base.device)
@@ -110,6 +112,7 @@ def main():
         fall_info = {}
         trace = torch.zeros(steps, n, 4, device=base.device)  # h, pitch, roll, base contact force
         err = {k: torch.zeros(n, device=base.device) for k in ["vx", "wz", "h", "pitch"]}
+        bias = {k: torch.zeros(n, device=base.device) for k in ["vx", "wz", "h", "pitch"]}
         count = 0
 
         term.command_b[:] = target
@@ -136,10 +139,15 @@ def main():
                 trace[step, :, 2] = torch.asin(-g[:, 1].clamp(-1, 1))
                 trace[step, :, 3] = contacts.data.net_forces_w.torch[:, contacts.body_names.index("base")].norm(dim=-1)
                 if step >= steps // 2:
-                    err["vx"] += (robot.data.root_lin_vel_b.torch[:, 0] - target[:, 0]).abs()
-                    err["wz"] += (robot.data.root_ang_vel_b.torch[:, 2] - target[:, 2]).abs()
-                    err["h"] += (robot.data.root_pos_w.torch[:, 2] - target[:, 3]).abs()
-                    err["pitch"] += (base_pitch(robot) - target[:, 4]).abs()
+                    e = {
+                        "vx": robot.data.root_lin_vel_b.torch[:, 0] - target[:, 0],
+                        "wz": robot.data.root_ang_vel_b.torch[:, 2] - target[:, 2],
+                        "h": robot.data.root_pos_w.torch[:, 2] - target[:, 3],
+                        "pitch": base_pitch(robot) - target[:, 4],
+                    }
+                    for k in e:
+                        err[k] += e[k].abs()
+                        bias[k] += e[k]
                     count += 1
 
         rows = []
@@ -157,6 +165,7 @@ def main():
             }
             for k, v in err.items():
                 row[f"err_{k}"] = float((v[sl][ok] / count).mean()) if ok.any() else None
+                row[f"bias_{k}"] = float((bias[k][sl][ok] / count).mean()) if ok.any() else None
             rows.append(row)
         out = args_cli.out or os.path.join(os.path.dirname(os.path.abspath(args_cli.checkpoint)), "eval_posture.json")
         with open(out, "w") as f:

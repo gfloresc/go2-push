@@ -37,6 +37,12 @@ GO2_POSTURE_LIMITS = mdp.PostureLimitsCfg(
 # Base height of the default joint pose under Kp = 25, Kd = 0.5 (measured).
 GO2_NOMINAL_HEIGHT = 0.27
 
+# Joint order of the policy inputs/outputs (per leg). Fixed explicitly because each physics
+# backend orders the articulation differently (Newton per leg, PhysX per joint type); the
+# deployment bridge maps this order to the unitree_sdk2 motor indices.
+GO2_JOINT_ORDER = [f"{leg}_{joint}_joint" for leg in ("FL", "FR", "RL", "RR") for joint in ("hip", "thigh", "calf")]
+GO2_JOINTS = SceneEntityCfg("robot", joint_names=GO2_JOINT_ORDER, preserve_order=True)
+
 
 @configclass
 class Go2LocoFlatEnvCfg(UnitreeGo2FlatEnvCfg):
@@ -44,6 +50,12 @@ class Go2LocoFlatEnvCfg(UnitreeGo2FlatEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+
+        # fixed joint order for actions and joint observations
+        self.actions.joint_pos.joint_names = GO2_JOINT_ORDER
+        self.actions.joint_pos.preserve_order = True
+        self.observations.policy.joint_pos.params["asset_cfg"] = GO2_JOINTS
+        self.observations.policy.joint_vel.params["asset_cfg"] = GO2_JOINTS
 
         # commands: (vx, vy, wz, h, pitch); yaw rate is commanded directly (no heading control)
         self.commands.base_velocity = mdp.PostureVelocityCommandCfg(
@@ -113,8 +125,8 @@ class CriticObsCfg(ObsGroup):
     base_ang_vel = ObsTerm(func=mdp.base_ang_vel)
     projected_gravity = ObsTerm(func=mdp.projected_gravity)
     velocity_commands = ObsTerm(func=mdp.generated_commands, params={"command_name": "base_velocity"})
-    joint_pos = ObsTerm(func=mdp.joint_pos_rel)
-    joint_vel = ObsTerm(func=mdp.joint_vel_rel)
+    joint_pos = ObsTerm(func=mdp.joint_pos_rel, params={"asset_cfg": GO2_JOINTS})
+    joint_vel = ObsTerm(func=mdp.joint_vel_rel, params={"asset_cfg": GO2_JOINTS})
     actions = ObsTerm(func=mdp.last_action)
     base_height = ObsTerm(func=mdp.base_pos_z)
 
@@ -137,7 +149,13 @@ class Go2LocoFlatRealEnvCfg(Go2LocoFlatEnvCfg):
 
         # actions: 0-20 ms command latency (0-4 physics steps of 5 ms)
         self.actions.joint_pos = mdp.DelayedJointPositionActionCfg(
-            asset_name="robot", joint_names=[".*"], scale=0.25, use_default_offset=True, min_delay=0, max_delay=4
+            asset_name="robot",
+            joint_names=GO2_JOINT_ORDER,
+            preserve_order=True,
+            scale=0.25,
+            use_default_offset=True,
+            min_delay=0,
+            max_delay=4,
         )
 
         # dynamics randomization
