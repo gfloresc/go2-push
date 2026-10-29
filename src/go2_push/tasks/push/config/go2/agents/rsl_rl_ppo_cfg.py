@@ -21,3 +21,13 @@ class Go2PushFlatPPORunnerCfg(Go2LocoFlatPPORunnerCfg):
         # 10 Hz decisions over 30 s episodes: longer horizon than locomotion
         self.algorithm.gamma = 0.995
         self.algorithm.entropy_coef = 0.005
+
+
+@configclass
+class Go2PushPoseFlatPPORunnerCfg(Go2PushFlatPPORunnerCfg):
+    """Stage 3b: continued from the stage-3a policy (pass its checkpoint with --checkpoint)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "go2_push_pose_flat"
+        self.max_iterations = 2000

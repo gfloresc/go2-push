@@ -52,6 +52,7 @@ def main():
     ev["goal_distance"], ev["rel_out_of_view"] = (0.8, 3.0), 0.2
     if args_cli.yaw_threshold_deg is not None:
         env_cfg.terminations.success.params["yaw_threshold"] = math.radians(args_cli.yaw_threshold_deg)
+        ev["goal_yaw_offset"] = (-math.pi, math.pi)
     if args_cli.video:
         from isaaclab_visualizers.newton.newton_visualizer_cfg import NewtonGLVisualizerCfg
 

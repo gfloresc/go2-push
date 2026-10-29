@@ -220,3 +220,27 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
                 "goal_bearing": (-math.radians(60), math.radians(60)),
             },
         )
+
+
+@configclass
+class Go2PushPoseFlatEnvCfg(Go2PushFlatEnvCfg):
+    """Stage 3b: box to a goal position AND orientation, preferring a comfortable body height.
+
+    Starts from the stage-3a policy (same observations and actions) at the final goal-distance
+    difficulty; a curriculum tightens the yaw tolerance (45 -> 15 deg) and widens the goal yaw.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        ev = self.events.reset_box_and_goal.params
+        ev["goal_distance"], ev["rel_out_of_view"] = (0.8, 3.0), 0.2
+        self.curriculum = PushPoseCurriculumCfg()
+        self.terminations.success.params["yaw_threshold"] = math.radians(45.0)
+        self.rewards.yaw_progress = RewTerm(func=mdp.box_yaw_progress, weight=1.0)
+        self.rewards.low_posture = RewTerm(func=mdp.low_posture_cost, weight=-300.0, params={"h_ref": 0.22})
+        self.episode_length_s = 40.0
+
+
+@configclass
+class PushPoseCurriculumCfg:
+    goal_yaw = CurrTerm(func=mdp.goal_yaw_curriculum)

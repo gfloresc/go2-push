@@ -258,3 +258,69 @@ def goal_distance_curriculum(
     params["goal_distance"] = (params["goal_distance"][0], start_max + lvl * (end_max - start_max))
     params["rel_out_of_view"] = start_out_of_view + lvl * (end_out_of_view - start_out_of_view)
     return lvl
+
+
+# -- stage 3b: posture preference and goal orientation ---------------------------------------------
+
+
+def low_posture_cost(env, h_ref: float = 0.22, action_name: str = "joint_pos") -> torch.Tensor:
+    """Squared shortfall [m^2] of the commanded base height below ``h_ref``.
+
+    Crouching lowers the plate (needed for narrow boxes) but leaves little foot clearance and
+    loads the knees; this soft cost makes the policy crouch only as much as the box requires.
+    """
+    h_cmd = env.action_manager.get_term(action_name).processed_actions[:, 3]
+    return torch.square((h_ref - h_cmd).clamp(min=0.0))
+
+
+class box_yaw_progress(ManagerTermBase):
+    """Decrease of the box-goal yaw error per second [rad/s] (with the box symmetry)."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.prev = box_yaw_error(env).abs().clone()
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.prev[ids] = box_yaw_error(self._env).abs()[ids]
+
+    def __call__(self, env, clip: float = 2.0):
+        e = box_yaw_error(env).abs()
+        r = ((self.prev - e) / env.step_dt).clamp(-clip, clip)
+        self.prev = e.clone()
+        return r
+
+
+def goal_yaw_curriculum(
+    env: ManagerBasedRLEnv,
+    env_ids,
+    event_name: str = "reset_box_and_goal",
+    start_tol_deg: float = 45.0,
+    end_tol_deg: float = 15.0,
+    start_offset_deg: float = 20.0,
+    end_offset_deg: float = 180.0,
+    promote_at: float = 0.6,
+    step: float = 0.1,
+):
+    """Tighten the yaw tolerance and widen the goal yaw offset when the recent success rate is high."""
+    if not hasattr(env, "_yaw_curriculum_level"):
+        env._yaw_curriculum_level = 0.0
+        env._yaw_curriculum_success = 0.0
+        _apply_yaw_level(env, 0.0, event_name, start_tol_deg, end_tol_deg, start_offset_deg, end_offset_deg)
+    if env_ids is None or isinstance(env_ids, slice) or len(env_ids) == 0:
+        return env._yaw_curriculum_level
+    succ = env.termination_manager.get_term("success")[env_ids].float().mean().item()
+    # slow average: the success signal arrives at every reset, the policy adapts over iterations
+    env._yaw_curriculum_success = 0.998 * env._yaw_curriculum_success + 0.002 * succ
+    if env._yaw_curriculum_success > promote_at and env._yaw_curriculum_level < 1.0:
+        env._yaw_curriculum_level = min(1.0, env._yaw_curriculum_level + step)
+        env._yaw_curriculum_success = 0.5 * promote_at
+        _apply_yaw_level(env, env._yaw_curriculum_level, event_name, start_tol_deg, end_tol_deg, start_offset_deg, end_offset_deg)
+    return env._yaw_curriculum_level
+
+
+def _apply_yaw_level(env, lvl, event_name, start_tol, end_tol, start_off, end_off):
+    tol = math.radians(start_tol + lvl * (end_tol - start_tol))
+    off = math.radians(start_off + lvl * (end_off - start_off))
+    env.termination_manager.get_term_cfg("success").params["yaw_threshold"] = tol
+    env.event_manager.get_term_cfg(event_name).params["goal_yaw_offset"] = (-off, off)
