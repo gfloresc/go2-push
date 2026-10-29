@@ -7,7 +7,8 @@ import gymnasium as gym
 
 import go2_push.tasks  # noqa: F401
 
-PROJECT_TASKS = ["Go2Push-Loco-Flat-v0", "Go2Push-Loco-Flat-Real-v0", "Go2Push-Push-Flat-v0", "Go2Push-PushPose-Flat-v0"]
+PROJECT_TASKS = ["Go2Push-Loco-Flat-v0", "Go2Push-Loco-Flat-Real-v0", "Go2Push-Push-Flat-v0", "Go2Push-PushPose-Flat-v0",
+                 "Go2Push-PushPrecise-Flat-v0"]
 
 
 def test_task_registrations():

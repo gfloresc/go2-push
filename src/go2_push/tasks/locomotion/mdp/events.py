@@ -29,7 +29,7 @@ def head_push_resistance(
 ):
     """Hold a sustained resistive force on the head, as a pushed object would.
 
-    Body frame (a flat plate on the head: the reaction is normal to the plate, plus friction):
+    Body frame (reaction against the head front, plus friction and a lateral part):
     ``Fx = -U(force_range)``, ``Fy = U(-lateral_ratio, lateral_ratio) * |Fx|``, applied at
     ``(contact_x, 0, U(contact_z_range))`` from the base CoM. The force stays until the next call
     (interval event). It is active more often for nose-down (pushing) commands.

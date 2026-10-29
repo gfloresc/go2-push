@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Gerardo Flores (RAPTOR Lab, TAMIU).
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Go2 pushing a box to a goal with a plate on its head.
+"""Go2 pushing a box to a goal with its bare head (camera head and chin).
 
 The high-level policy (10 Hz) outputs body commands ``(vx, vy, wz, h, pitch)`` that the frozen
 locomotion policy of stage 1 tracks at 50 Hz. Robot dynamics randomization is inherited from
@@ -27,15 +27,14 @@ from isaaclab.utils.noise import UniformNoiseCfg as Unoise
 
 from go2_push.tasks.locomotion.config.go2.flat_env_cfg import (  # noqa: F401
     GO2_POSTURE_LIMITS,
-    PLATE_FRONT_X,
-    PLATE_Z_RANGE,
+    HEAD_FRONT_X,
     Go2LocoFlatRealEnvCfg,
 )
 
 from ... import mdp
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 6))
-# frozen locomotion policy (stage 1, retrained with the chin plate)
+# frozen locomotion policy (stage 1, bare head)
 LOCOMOTION_POLICY = os.path.join(PROJECT_ROOT, os.environ.get("GO2_LOCO_POLICY", "policies/locomotion/policy.pt"))
 
 # Box family (depth x, width y, height z) [m]; env i gets BOX_SIZES[i % len]
@@ -63,7 +62,7 @@ class PushObsCfg:
 
     @configclass
     class CriticCfg(ObsGroup):
-        """Privileged: the true box state (pose, velocity, mass, plate force) plus the policy inputs."""
+        """Privileged: the true box state (pose, velocity, mass, head force) plus the policy inputs."""
 
         box_true = ObsTerm(func=mdp.box_state_privileged)
         box = ObsTerm(func=mdp.perceived_box_pose)
@@ -91,20 +90,21 @@ class PushRewardsCfg:
     success = RewTerm(func=mdp.success_bonus, weight=10.0, params={"time_bonus": 1.0})
     time = RewTerm(func=mdp.is_alive, weight=-0.5)
     # shaping
-    approach = RewTerm(func=mdp.robot_box_approach, weight=1.0)
-    centered = RewTerm(func=mdp.box_centered_on_plate, weight=0.5)
+    approach = RewTerm(func=mdp.robot_box_approach, weight=1.0, params={"head_x": HEAD_FRONT_X})
+    centered = RewTerm(func=mdp.box_centered_on_head, weight=0.5, params={"head_x": HEAD_FRONT_X})
     # penalties
     failure = RewTerm(
         func=mdp.is_terminated_term, weight=-200.0, params={"term_keys": ["bad_orientation", "base_too_low", "box_tipped"]}
     )
-    head_contact = RewTerm(func=mdp.box_head_contact, weight=-2.0)
+    # push with the head only: no trunk or front-leg contacts with the box
+    body_contact = RewTerm(func=mdp.box_body_contact, weight=-2.0)
     command_rate = RewTerm(func=mdp.action_rate_l2, weight=-0.05)
 
 
 @configclass
 class PushTerminationsCfg:
     time_out = DoneTerm(func=mdp.time_out, time_out=True)
-    # contact-based termination would fire on plate-box contacts: use orientation and height
+    # falls from orientation and height (the base contact sensor is not used)
     bad_orientation = DoneTerm(func=mdp.bad_orientation, params={"limit_angle": math.radians(70)})
     base_too_low = DoneTerm(func=mdp.root_height_below_minimum, params={"minimum_height": 0.09})
     box_tipped = DoneTerm(func=mdp.box_tipped)
@@ -138,7 +138,7 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
         self.scene.env_spacing = 8.0
         self.scene.num_envs = 1024
 
-        # scene: the head plate comes from the locomotion env; add a box
+        # scene: add a box
         self.scene.box = RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/Box",
             spawn=MultiAssetSpawnerCfg(
@@ -158,14 +158,11 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
             init_state=RigidObjectCfg.InitialStateCfg(pos=(1.0, 0.0, 0.2)),
         )
 
-        # contact forces on the box per robot part: plate (base body), camera head, chin (LiDAR)
+        # contact forces on the box per robot part: the head (BOX_PUSH_PARTS, allowed) and the
+        # trunk and front legs (BOX_BODY_PARTS, penalized)
         self.scene.box_contact = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Box",
-            filter_prim_paths_expr=[
-                "{ENV_REGEX_NS}/Robot/base",
-                "{ENV_REGEX_NS}/Robot/Head_upper",
-                "{ENV_REGEX_NS}/Robot/Head_lower",
-            ],
+            filter_prim_paths_expr=[f"{{ENV_REGEX_NS}}/Robot/{b}" for b in mdp.BOX_PUSH_PARTS + mdp.BOX_BODY_PARTS],
             history_length=1,
         )
 
@@ -244,3 +241,26 @@ class Go2PushPoseFlatEnvCfg(Go2PushFlatEnvCfg):
 @configclass
 class PushPoseCurriculumCfg:
     goal_yaw = CurrTerm(func=mdp.goal_yaw_curriculum)
+
+
+@configclass
+class Go2PushPreciseFlatEnvCfg(Go2PushPoseFlatEnvCfg):
+    """Stage 3c: pushing with the bare head, tighter goal tolerances and a stronger push for speed.
+
+    Starts from the stage-3b policy (same observations and actions) with the goal yaw already
+    in +-180 deg; the curriculum tightens the tolerances from 15 cm / 15 deg to 10 cm / 8 deg.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.curriculum.goal_yaw.params = {
+            "start_tol_deg": 15.0,
+            "end_tol_deg": 8.0,
+            "start_offset_deg": 180.0,
+            "end_offset_deg": 180.0,
+            "start_pos_tol": 0.15,
+            "end_pos_tol": 0.10,
+        }
+        # faster: a larger cost per second and a larger bonus for the time left
+        self.rewards.time.weight = -1.0
+        self.rewards.success.params["time_bonus"] = 2.0

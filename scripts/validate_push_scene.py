@@ -4,9 +4,9 @@
 """Validate the pushing scene with a hand-written controller (no learning).
 
 Two phases per robot: (1) walk to a point behind the box, aligned with the goal; (2) lower the
-body (8 deg nose down) so the plate meets the box at 40% of its height, and push toward the goal
+body (8 deg nose down) so the head meets the box at 40% of its height, and push toward the goal
 while correcting heading and lateral offset; return to (1) if the box escapes. Reports success,
-falls, tipped boxes and which robot part touched the box (plate, camera head or chin/LiDAR). ``--video`` records a follow-camera
+falls, tipped boxes and which robot part touched the box (camera head, chin/LiDAR, or trunk/front legs). ``--video`` records a follow-camera
 clip of env 0.
 
 .. code-block:: bash
@@ -52,11 +52,11 @@ def wrap(a):
 
 
 def push_height_for_box(box_h: torch.Tensor) -> torch.Tensor:
-    """Base height that puts the plate center at 40% of the box height with 8 deg nose down.
+    """Base height that puts the head front center at 40% of the box height with 8 deg nose down.
 
-    Plate center in the base frame is (0.374, -0.065): its height is h - 0.374 sin(p) - 0.065 cos(p).
+    Head front center in the base frame is (0.34, -0.03): its height is h - 0.34 sin(p) - 0.03 cos(p).
     """
-    offset = 0.374 * math.sin(PUSH_PITCH) + 0.065 * math.cos(PUSH_PITCH)
+    offset = 0.34 * math.sin(PUSH_PITCH) + 0.03 * math.cos(PUSH_PITCH)
     return (0.4 * box_h + offset).clamp(0.21, 0.30)  # lower bases leave no speed (posture boundary)
 
 
@@ -78,7 +78,7 @@ def main():
         dev = base.device
         env.reset()
         robot, box = base.scene["robot"], base.scene["box"]
-        box_contact = base.scene["box_contact"]  # filters: [plate (base), camera head, chin]
+        box_contact = base.scene["box_contact"]  # filters: [camera head, chin, trunk and front legs...]
         act = base.action_manager.get_term("joint_pos")
         goal = base.command_manager.get_term("box_goal").goal_w
         sizes = box_sizes(base, BOX_SIZES)
@@ -90,7 +90,7 @@ def main():
 
         phase = torch.zeros(n, dtype=torch.long, device=dev)
         done = torch.zeros(n, dtype=torch.bool, device=dev)
-        result = {k: torch.zeros(n, device=dev) for k in ["success", "fell", "tipped", "time", "plate_force", "camera_force", "chin_force"]}
+        result = {k: torch.zeros(n, device=dev) for k in ["success", "fell", "tipped", "time", "body_force", "camera_force", "chin_force"]}
         push_h = push_height_for_box(sizes[:, 2])
         viz = None
         frames = []
@@ -128,7 +128,7 @@ def main():
             vx_a = (c * to_pre[:, 0] + s * to_pre[:, 1]).clamp(-0.3, 0.6)
             vy_a = (-s * to_pre[:, 0] + c * to_pre[:, 1]).clamp(-0.3, 0.3)
             wz_a = (1.5 * wrap(psi_des - yaw)).clamp(-1.0, 1.0)
-            # push: slow forward, steer toward the goal and keep the box centered on the plate
+            # push: slow forward, steer toward the goal and keep the box centered on the head
             wz_p = (1.2 * wrap(psi_bg - yaw) + 1.5 * by).clamp(-0.6, 0.6)
             vy_p = (1.0 * by).clamp(-0.15, 0.15)
             push = phase == 1
@@ -144,8 +144,9 @@ def main():
 
             # bookkeeping (first episode of each env only)
             term = base.termination_manager
-            fm = box_contact.data.force_matrix_w.torch[:, 0].norm(dim=-1)  # (n, 3 filters)
-            for k, j in (("plate_force", 0), ("camera_force", 1), ("chin_force", 2)):
+            fm = box_contact.data.force_matrix_w.torch[:, 0].norm(dim=-1)  # (n, filters)
+            fm = torch.stack([fm[:, 2:].max(dim=1).values, fm[:, 0], fm[:, 1]], dim=1)
+            for k, j in (("body_force", 0), ("camera_force", 1), ("chin_force", 2)):
                 result[k] = torch.where(done, result[k], torch.maximum(result[k], fm[:, j]))
             up_z = math_utils.quat_apply(box.data.root_quat_w.torch, torch.tensor([[0.0, 0.0, 1.0]], device=dev).expand(n, 3))[:, 2]
             new_tip = ~done & (up_z.abs() < 0.8) & (up_z.abs() > 0.2)
@@ -183,7 +184,7 @@ def main():
         sr = result["success"].mean() * 100
         print(f"[VALID] robots {n} | success {sr:.0f}% | falls {result['fell'].mean() * 100:.0f}% | "
               f"tipped boxes {result['tipped'].mean() * 100:.0f}% | "
-              f"box touched plate {(result['plate_force'] > 1.0).float().mean() * 100:.0f}% / camera {(result['camera_force'] > 1.0).float().mean() * 100:.0f}% / chin {(result['chin_force'] > 1.0).float().mean() * 100:.0f}% | "
+              f"box touched body {(result['body_force'] > 1.0).float().mean() * 100:.0f}% / camera {(result['camera_force'] > 1.0).float().mean() * 100:.0f}% / chin {(result['chin_force'] > 1.0).float().mean() * 100:.0f}% | "
               f"mean time to goal {result['time'][result['success'] > 0].mean():.1f} s")
         for hz in sorted({s[2] for s in BOX_SIZES}):
             sel = sizes[:, 2] == hz

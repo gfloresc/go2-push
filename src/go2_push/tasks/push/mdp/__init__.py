@@ -18,9 +18,12 @@ from .scene_terms import (  # noqa: F401
     reset_box_and_goal,
 )
 from .pushing import (  # noqa: F401
+    BOX_BODY_PARTS,
+    BOX_PUSH_PARTS,
     box_at_goal,
-    box_centered_on_plate,
-    box_head_contact,
+    box_body_contact,
+    box_centered_on_head,
+    box_push_force,
     box_progress,
     box_state_privileged,
     box_tipped,

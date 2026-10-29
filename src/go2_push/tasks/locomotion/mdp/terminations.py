@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Gerardo Flores (RAPTOR Lab, TAMIU).
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Geometric ground checks for bodies that share the base with the push plate."""
+"""Geometric ground checks for the trunk and other base-frame points."""
 
 from __future__ import annotations
 
@@ -34,8 +34,8 @@ def trunk_touches_ground(
 ) -> torch.Tensor:
     """True when a bottom corner of the trunk box reaches the ground (a fall).
 
-    Replaces the base contact sensor, which cannot tell the trunk from the push plate
-    attached to the same body.
+    Replaces the base contact sensor (kept from the stages with a push plate on the base body;
+    it also keeps falls consistent across physics backends).
     """
     hx, hy, hz = half_extents
     corners = torch.tensor([[sx * hx, sy * hy, -hz] for sx in (-1, 1) for sy in (-1, 1)], device=env.device)
@@ -48,6 +48,6 @@ def points_near_ground(
     clearance: float,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> torch.Tensor:
-    """Number of base-frame points (e.g. the plate's bottom corners) closer than ``clearance`` to the ground."""
+    """Number of base-frame points  closer than ``clearance`` to the ground."""
     pts = torch.tensor(points, device=env.device)
     return (_points_height(env, pts, asset_cfg) < clearance).float().sum(dim=1)

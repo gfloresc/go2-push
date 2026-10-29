@@ -4,17 +4,18 @@ Especificación para correr la política `Go2Push-Loco-Flat-Real-v0` en el robot
 `unitree_sdk2` (modo bajo nivel, `LowCmd`). Valores tomados de la configuración guardada con el
 entrenamiento (`logs/rsl_rl/go2_loco_flat_real/<run>/params/env.yaml`).
 
-Política vigente: `policies/locomotion/` (reentrenada con la placa en la barbilla; el run de
+Política vigente: `policies/locomotion/` (sin placa: el robot empuja con la cabeza; el run de
 origen está en `policies/locomotion/README.md`). Formatos: `policy.pt` (TorchScript) y
 `policy.onnx`. Red: MLP 256-256-128 (ELU), salida determinista (media de la gaussiana), sin
 normalización de observaciones.
 
-## Placa de empuje
+## Empuje con la cabeza
 
-Frente a la parte inferior de la cabeza (la "barbilla" donde va el LiDAR), debajo de la cámara:
-cara frontal en x = 0.38 m, z de −0.115 a −0.015 m (marco del cuerpo), 0.22 m de ancho, 12 mm de
-espesor. La cámara queda libre; el LiDAR queda tapado hacia el frente. La política se entrenó con
-esta placa (masa y geometría) y con una fuerza de resistencia de 0–20 N aplicada sobre ella.
+Sin herramientas en el robot: el objeto se empuja con la cabeza (cámara y barbilla con el LiDAR).
+En el modelo la cabeza es un cilindro vertical (radio 0.05 m en x = 0.285, z −0.035 a 0.055 m) y
+una esfera en la barbilla (radio 0.047 m en x = 0.293, z = −0.06), marco del cuerpo. La política
+se entrenó con una fuerza de resistencia de 0–20 N aplicada al frente de la cabeza
+(x = 0.34 m, z de −0.10 a 0.04 m) con componente lateral de hasta 40 %.
 
 ## Lazo de control
 
@@ -78,7 +79,7 @@ agrega nada.
 - `h` [m]: altura del origen del cuerpo sobre el piso. Postura nominal 0.27 m.
 - `pitch` [rad]: **positivo = nariz abajo** (`pitch = asin(g_b,x)` con la gravedad proyectada).
 - Región alcanzable (márgenes incluidos): h 0.136–0.379 m con el cuerpo nivelado; nariz arriba
-  hasta ~38° y **nariz abajo hasta ~26°** a media altura (la barbilla y la placa quedan a ≥ 2 cm
+  hasta ~38° y **nariz abajo hasta ~32°** a media altura (la barbilla queda a ≥ 2 cm
   del piso); 0° en los extremos de h. Comandos fuera de esa región no se entrenaron:
   el módulo superior debe recortarlos con `posture_slack` (`src/go2_push/tasks/locomotion/mdp/commands.py`).
 

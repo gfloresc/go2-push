@@ -3,7 +3,8 @@
 
 """Evaluate a pushing policy: one episode per robot at the final curriculum difficulty.
 
-Reports success, time to goal, final error, falls, tipped boxes and head contacts, overall and
+Reports success, time to goal, final error, falls, tipped boxes and body contacts (trunk or front
+legs touching the box), overall and
 per box height and mass. ``--video`` records a follow-camera clip of env 0.
 
 .. code-block:: bash
@@ -23,6 +24,7 @@ parser.add_argument("--task", type=str, default="Go2Push-Push-Flat-v0")
 parser.add_argument("--checkpoint", type=str, required=True)
 parser.add_argument("--num_envs", type=int, default=540)
 parser.add_argument("--yaw_threshold_deg", type=float, default=None, help="Also require the goal yaw (stage 3b).")
+parser.add_argument("--pos_threshold", type=float, default=None, help="Goal position tolerance [m] (with --yaw_threshold_deg).")
 parser.add_argument("--video", type=str, default=None)
 parser.add_argument("--out", type=str, default=None)
 add_launcher_args(parser)
@@ -38,7 +40,7 @@ import torch
 import isaaclab.utils.math as math_utils
 
 import go2_push.tasks  # noqa: F401
-from go2_push.tasks.push.mdp import box_goal_distance, box_yaw_error
+from go2_push.tasks.push.mdp import box_body_contact, box_goal_distance, box_push_force, box_yaw_error
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import resolve_task_config
 
@@ -52,6 +54,8 @@ def main():
     ev["goal_distance"], ev["rel_out_of_view"] = (0.8, 3.0), 0.2
     if args_cli.yaw_threshold_deg is not None:
         env_cfg.terminations.success.params["yaw_threshold"] = math.radians(args_cli.yaw_threshold_deg)
+        if args_cli.pos_threshold is not None:
+            env_cfg.terminations.success.params["pos_threshold"] = args_cli.pos_threshold
         ev["goal_yaw_offset"] = (-math.pi, math.pi)
     if args_cli.video:
         from isaaclab_visualizers.newton.newton_visualizer_cfg import NewtonGLVisualizerCfg
@@ -69,13 +73,12 @@ def main():
         n, dev = base.num_envs, base.device
         robot, box = base.scene["robot"], base.scene["box"]
         term = base.termination_manager
-        box_contact = base.scene["box_contact"]
         sizes = base.command_manager.get_term("box_goal").box_size
         mass = box.data.body_mass.torch.reshape(n, -1)[:, 0].clone()
         start_dist = box_goal_distance(base).clone()
 
         done = torch.zeros(n, dtype=torch.bool, device=dev)
-        res = {k: torch.zeros(n, device=dev) for k in ["success", "fell", "tipped", "time", "final_dist", "final_yaw", "head"]}
+        res = {k: torch.zeros(n, device=dev) for k in ["success", "fell", "tipped", "time", "final_dist", "final_yaw", "body"]}
         frames, viz = [], None
         if args_cli.video:
             viz = next(v for v in base.sim.visualizers if hasattr(v, "render_rgb_array"))
@@ -90,14 +93,14 @@ def main():
                 # metrics are read before the step so a reset does not overwrite them
                 dist, yaw_err = box_goal_distance(base), box_yaw_error(base).abs()
                 obs, _, dones, _ = env.step(policy(obs))
-                head = box_contact.data.force_matrix_w.torch[:, 0, 1:].norm(dim=-1).max(dim=1).values > 1.0
-                pushing = ~done & (box_contact.data.force_matrix_w.torch[:, 0, 0].norm(dim=-1) > 1.0)
+                body = box_body_contact(base) > 0
+                pushing = ~done & (box_push_force(base) > 1.0)
                 if pushing.any():
                     c = act.processed_actions[pushing]
                     cmd_sum += c.sum(0)
                     cmd_sq += (c * c).sum(0)
                     cmd_n += int(pushing.sum())
-                res["head"] = torch.where(done, res["head"], torch.maximum(res["head"], head.float()))
+                res["body"] = torch.where(done, res["body"], torch.maximum(res["body"], body.float()))
                 ended = ~done & dones.bool()
                 for k, name in (("success", "success"), ("tipped", "box_tipped")):
                     res[k] = torch.where(ended & term.get_term(name), torch.ones_like(dist), res[k])
@@ -133,7 +136,7 @@ def main():
             return (f"[EVAL] {label:18s} n={int(sel.sum()):4d} | success {100 * s[sel].float().mean():5.1f}% | "
                     f"time {res['time'][ss].mean():4.1f} s | box speed {speed:.2f} m/s | "
                     f"falls {100 * res['fell'][sel].mean():.1f}% | tipped {100 * res['tipped'][sel].mean():.1f}% | "
-                    f"head contact {100 * res['head'][sel].mean():.1f}%")
+                    f"body contact {100 * res['body'][sel].mean():.1f}%")
 
         print(line(torch.ones_like(s), "all"))
         for hz in sorted(set(sizes[:, 2].tolist())):
@@ -148,7 +151,7 @@ def main():
         if cmd_n:
             m = cmd_sum / cmd_n
             sd = (cmd_sq / cmd_n - m * m).clamp_min(0).sqrt()
-            print(f"[EVAL] commands while the plate pushes the box (mean +- std): vx {m[0]:.2f}+-{sd[0]:.2f} m/s, "
+            print(f"[EVAL] commands while the head pushes the box (mean +- std): vx {m[0]:.2f}+-{sd[0]:.2f} m/s, "
                   f"vy {m[1]:+.2f}+-{sd[1]:.2f}, wz {m[2]:+.2f}+-{sd[2]:.2f} rad/s, h {m[3]:.3f}+-{sd[3]:.3f} m, "
                   f"pitch {math.degrees(m[4]):+.1f}+-{math.degrees(sd[4]):.1f} deg (nose down > 0)")
         if frames:

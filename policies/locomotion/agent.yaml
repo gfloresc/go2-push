@@ -2,7 +2,7 @@ seed: 42
 device: cuda:0
 num_steps_per_env: 24
 init_at_random_ep_len: true
-max_iterations: 3000
+max_iterations: 1500
 empirical_normalization: {}
 obs_groups:
   actor:
@@ -13,13 +13,13 @@ clip_actions: null
 check_for_nan: true
 save_interval: 50
 experiment_name: go2_loco_flat_real
-run_name: 1f_chinplate
+run_name: 1g_barehead
 logger: tensorboard
 neptune_project: isaaclab
 wandb_project: isaaclab
 resume: false
 load_run: .*
-load_checkpoint: model_.*.pt
+load_checkpoint: /home/gerardo/proyectos/go2-push/logs/rsl_rl/go2_loco_flat_real/2026-10-28_23-32-07_1f_chinplate/model_2999.pt
 class_name: OnPolicyRunner
 actor:
   class_name: MLPModel

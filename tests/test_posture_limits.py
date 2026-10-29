@@ -31,7 +31,7 @@ def test_pitch_range_is_coupled_to_height():
     assert _slack(0.15, 15.0) < 0.0 and _slack(0.36, 15.0) < 0.0
 
 
-def test_nose_down_limited_by_chin_and_plate():
-    # the chin (LiDAR) and the push plate must stay 2 cm above the ground: about 26 deg nose down
-    assert max(_slack(h / 1000, 25.0) for h in range(130, 390)) > 0.0
-    assert max(_slack(h / 1000, 28.0) for h in range(130, 390)) < 0.0
+def test_nose_down_limited_by_chin():
+    # the chin (LiDAR) must stay 2 cm above the ground: about 32 deg nose down
+    assert max(_slack(h / 1000, 31.0) for h in range(130, 390)) > 0.0
+    assert max(_slack(h / 1000, 34.0) for h in range(130, 390)) < 0.0

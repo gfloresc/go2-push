@@ -44,9 +44,9 @@ class PostureLimitsCfg:
     ground_clearance: float = MISSING
     """Minimum trunk-to-ground distance [m]."""
     head_points: tuple[tuple[float, float, float], ...] = ()
-    """Low points of the head and the push plate, ``(x, z, radius)`` in the base frame [m]."""
+    """Low points of the head, ``(x, z, radius)`` in the base frame [m]."""
     head_clearance: float = 0.0
-    """Minimum distance [m] from the head points to the ground (protects the LiDAR and the plate)."""
+    """Minimum distance [m] from the head points to the ground (protects the LiDAR)."""
 
 
 def posture_slack(h: torch.Tensor, pitch: torch.Tensor, limits: PostureLimitsCfg) -> torch.Tensor:

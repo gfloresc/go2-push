@@ -42,6 +42,10 @@ def box_yaw_error(env: ManagerBasedEnv, command_name: str = "box_goal", box_cfg=
     return torch.remainder(err + period / 2, period) - period / 2
 
 
+# Filters of the box contact sensor, in this order: the head pushes, the rest must not touch the box
+BOX_PUSH_PARTS = ["Head_upper", "Head_lower"]
+BOX_BODY_PARTS = ["base", "FL_thigh", "FR_thigh", "FL_calf", "FR_calf", "FL_foot", "FR_foot"]
+
 # -- perception ------------------------------------------------------------------------------------
 
 
@@ -124,14 +128,14 @@ def goal_pose_in_robot_frame(env: ManagerBasedEnv, command_name: str = "box_goal
 
 
 def box_state_privileged(env: ManagerBasedEnv, box_cfg=SceneEntityCfg("box")) -> torch.Tensor:
-    """True box pose and velocity in the robot yaw frame, mass, and plate contact force."""
+    """True box pose and velocity in the robot yaw frame, mass, and head contact force."""
     box = env.scene[box_cfg.name]
     pos, yaw_q = _robot_yaw_frame(env)
     rel = math_utils.quat_apply_inverse(yaw_q, box.data.root_pos_w.torch - pos)
     vel = math_utils.quat_apply_inverse(yaw_q, box.data.root_lin_vel_w.torch)
     dyaw = wrap(_yaw(box.data.root_quat_w.torch) - _yaw(yaw_q))
     mass = box.data.body_mass.torch.reshape(env.num_envs, -1)[:, :1]
-    force = env.scene["box_contact"].data.force_matrix_w.torch[:, 0, 0].norm(dim=-1, keepdim=True)
+    force = box_push_force(env).unsqueeze(1)
     up_z = math_utils.quat_apply(box.data.root_quat_w.torch, torch.tensor([[0.0, 0.0, 1.0]], device=env.device).expand(env.num_envs, 3))[:, 2:]
     return torch.cat(
         [rel, torch.cos(dyaw).unsqueeze(1), torch.sin(dyaw).unsqueeze(1), vel[:, :2], box.data.root_ang_vel_w.torch[:, 2:],
@@ -162,36 +166,37 @@ class box_progress(ManagerTermBase):
 
 
 class robot_box_approach(ManagerTermBase):
-    """Decrease of the plate-to-box distance per second, only while the box is not yet at the plate."""
+    """Decrease of the head-to-box distance per second, only while the box is not yet at the head."""
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
+        self.head_x = cfg.params["head_x"]
         self.prev = self._dist(env).clone()
 
-    def _dist(self, env, plate_x: float = 0.38):
+    def _dist(self, env):
         pos, yaw_q = _robot_yaw_frame(env)
-        fwd = math_utils.quat_apply(yaw_q, torch.tensor([[plate_x, 0.0, 0.0]], device=env.device).expand(env.num_envs, 3))
+        fwd = math_utils.quat_apply(yaw_q, torch.tensor([[self.head_x, 0.0, 0.0]], device=env.device).expand(env.num_envs, 3))
         return (env.scene["box"].data.root_pos_w.torch[:, :2] - (pos + fwd)[:, :2]).norm(dim=1)
 
     def reset(self, env_ids=None):
         ids = slice(None) if env_ids is None else env_ids
         self.prev[ids] = self._dist(self._env)[ids]
 
-    def __call__(self, env, near: float = 0.35, clip: float = 1.0):
+    def __call__(self, env, head_x: float, near: float = 0.35, clip: float = 1.0):
         d = self._dist(env)
         r = ((self.prev - d) / env.step_dt).clamp(-clip, clip) * (self.prev > near)
         self.prev = d.clone()
         return r
 
 
-def box_centered_on_plate(env, std: float = 0.08, plate_x: float = 0.38, box_cfg=SceneEntityCfg("box")):
-    """While the box is at the plate, reward a small lateral offset of its center."""
+def box_centered_on_head(env, head_x: float, std: float = 0.08, box_cfg=SceneEntityCfg("box")):
+    """While the box is at the head, reward a small lateral offset of its center."""
     box = env.scene[box_cfg.name]
     pos, yaw_q = _robot_yaw_frame(env)
     rel = math_utils.quat_apply_inverse(yaw_q, box.data.root_pos_w.torch - pos)
     sizes = env.command_manager.get_term("box_goal").box_size
-    at_plate = (rel[:, 0] > plate_x) & (rel[:, 0] < plate_x + 0.5 * sizes[:, :2].max(dim=1).values + 0.1)
-    return torch.exp(-torch.square(rel[:, 1] / std)) * at_plate
+    at_head = (rel[:, 0] > head_x) & (rel[:, 0] < head_x + 0.5 * sizes[:, :2].max(dim=1).values + 0.1)
+    return torch.exp(-torch.square(rel[:, 1] / std)) * at_head
 
 
 def success_bonus(env, time_bonus: float = 1.0) -> torch.Tensor:
@@ -201,9 +206,15 @@ def success_bonus(env, time_bonus: float = 1.0) -> torch.Tensor:
     return succ * (1.0 + time_bonus * remaining) / env.step_dt
 
 
-def box_head_contact(env) -> torch.Tensor:
-    """Box touching the camera head or the chin (filters 1 and 2 of the box contact sensor)."""
-    f = env.scene["box_contact"].data.force_matrix_w.torch[:, 0, 1:].norm(dim=-1)
+def box_push_force(env) -> torch.Tensor:
+    """Contact force [N] between the head (camera head + chin) and the box."""
+    f = env.scene["box_contact"].data.force_matrix_w.torch[:, 0, : len(BOX_PUSH_PARTS)]
+    return f.sum(dim=1).norm(dim=-1)
+
+
+def box_body_contact(env) -> torch.Tensor:
+    """Number of trunk and front-leg bodies touching the box (the box must be pushed with the head)."""
+    f = env.scene["box_contact"].data.force_matrix_w.torch[:, 0, len(BOX_PUSH_PARTS) :].norm(dim=-1)
     return (f > 1.0).float().sum(dim=1)
 
 
@@ -266,7 +277,7 @@ def goal_distance_curriculum(
 def low_posture_cost(env, h_ref: float = 0.22, action_name: str = "joint_pos") -> torch.Tensor:
     """Squared shortfall [m^2] of the commanded base height below ``h_ref``.
 
-    Crouching lowers the plate (needed for narrow boxes) but leaves little foot clearance and
+    Crouching lowers the head (needed for narrow boxes) but leaves little foot clearance and
     loads the knees; this soft cost makes the policy crouch only as much as the box requires.
     """
     h_cmd = env.action_manager.get_term(action_name).processed_actions[:, 3]
@@ -301,12 +312,18 @@ def goal_yaw_curriculum(
     end_offset_deg: float = 180.0,
     promote_at: float = 0.6,
     step: float = 0.1,
+    start_pos_tol: float | None = None,
+    end_pos_tol: float | None = None,
 ):
-    """Tighten the yaw tolerance and widen the goal yaw offset when the recent success rate is high."""
+    """Tighten the yaw tolerance and widen the goal yaw offset when the recent success rate is high.
+
+    With ``start_pos_tol``/``end_pos_tol`` [m] it also tightens the position tolerance.
+    """
+    tols = (start_tol_deg, end_tol_deg, start_offset_deg, end_offset_deg, start_pos_tol, end_pos_tol)
     if not hasattr(env, "_yaw_curriculum_level"):
         env._yaw_curriculum_level = 0.0
         env._yaw_curriculum_success = 0.0
-        _apply_yaw_level(env, 0.0, event_name, start_tol_deg, end_tol_deg, start_offset_deg, end_offset_deg)
+        _apply_yaw_level(env, 0.0, event_name, *tols)
     if env_ids is None or isinstance(env_ids, slice) or len(env_ids) == 0:
         return env._yaw_curriculum_level
     succ = env.termination_manager.get_term("success")[env_ids].float().mean().item()
@@ -315,12 +332,14 @@ def goal_yaw_curriculum(
     if env._yaw_curriculum_success > promote_at and env._yaw_curriculum_level < 1.0:
         env._yaw_curriculum_level = min(1.0, env._yaw_curriculum_level + step)
         env._yaw_curriculum_success = 0.5 * promote_at
-        _apply_yaw_level(env, env._yaw_curriculum_level, event_name, start_tol_deg, end_tol_deg, start_offset_deg, end_offset_deg)
+        _apply_yaw_level(env, env._yaw_curriculum_level, event_name, *tols)
     return env._yaw_curriculum_level
 
 
-def _apply_yaw_level(env, lvl, event_name, start_tol, end_tol, start_off, end_off):
+def _apply_yaw_level(env, lvl, event_name, start_tol, end_tol, start_off, end_off, start_pos=None, end_pos=None):
     tol = math.radians(start_tol + lvl * (end_tol - start_tol))
     off = math.radians(start_off + lvl * (end_off - start_off))
     env.termination_manager.get_term_cfg("success").params["yaw_threshold"] = tol
+    if start_pos is not None:
+        env.termination_manager.get_term_cfg("success").params["pos_threshold"] = start_pos + lvl * (end_pos - start_pos)
     env.event_manager.get_term_cfg(event_name).params["goal_yaw_offset"] = (-off, off)
