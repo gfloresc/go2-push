@@ -8,3 +8,6 @@
 
 *.bat text eol=crlf
 *.sh text eol=lf
+
+# trained policies are small (<1 MB): keep them in plain git, not LFS
+policies/**/*.pt -filter -diff -merge binary

@@ -11,3 +11,4 @@ from .actions import DelayedJointPositionAction, DelayedJointPositionActionCfg  
 from .events import head_push_resistance  # noqa: F401
 from .commands import PostureLimitsCfg, PostureVelocityCommand, PostureVelocityCommandCfg, base_pitch, posture_slack  # noqa: F401
 from .rewards import base_roll_l2, feet_air_when_still, track_base_height_exp, track_base_pitch_exp  # noqa: F401
+from .terminations import points_near_ground, trunk_touches_ground  # noqa: F401

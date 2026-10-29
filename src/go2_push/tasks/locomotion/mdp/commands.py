@@ -43,6 +43,10 @@ class PostureLimitsCfg:
     """Half height of the trunk collision box [m]."""
     ground_clearance: float = MISSING
     """Minimum trunk-to-ground distance [m]."""
+    head_points: tuple[tuple[float, float, float], ...] = ()
+    """Low points of the head and the push plate, ``(x, z, radius)`` in the base frame [m]."""
+    head_clearance: float = 0.0
+    """Minimum distance [m] from the head points to the ground (protects the LiDAR and the plate)."""
 
 
 def posture_slack(h: torch.Tensor, pitch: torch.Tensor, limits: PostureLimitsCfg) -> torch.Tensor:
@@ -57,6 +61,8 @@ def posture_slack(h: torch.Tensor, pitch: torch.Tensor, limits: PostureLimitsCfg
         slack += [leg - limits.leg_min, limits.leg_max - leg]
     for x in (limits.trunk_half_length, -limits.trunk_half_length):
         slack.append(h - x * s - limits.trunk_half_height * c - limits.ground_clearance)
+    for x, z, r in limits.head_points:
+        slack.append(h - x * s + z * c - r - limits.head_clearance)
     return torch.stack(slack, dim=-1).min(dim=-1).values
 
 

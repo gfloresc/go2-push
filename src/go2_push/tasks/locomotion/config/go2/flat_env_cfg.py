@@ -15,15 +15,26 @@ from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
-from isaaclab.utils import configclass
+from isaaclab.managers import TerminationTermCfg as DoneTerm
+from isaaclab.utils import configclass, replace
 
 from isaaclab_tasks.core.velocity.config.go2.flat_env_cfg import UnitreeGo2FlatEnvCfg
 
 from ... import mdp
 
+from go2_push.assets.go2_plate import (  # noqa: E402, F401
+    PLATE_CENTER,
+    PLATE_FRONT_X,
+    PLATE_THICKNESS,
+    PLATE_WIDTH,
+    PLATE_Z_RANGE,
+    UNITREE_GO2_PLATE_CFG,
+)
+
 # Leg kinematics measured in sim with scripts/tools/go2_kinematics.py (thigh = calf = 0.213 m,
 # soft knee limits [-2.63, -0.93] rad -> hip-to-foot length 0.108..0.381 m). Margins: 1.5 cm of
-# leg travel at each end and 2 cm between trunk and ground.
+# leg travel at each end, 2 cm between trunk and ground, and 2 cm between the chin or the plate
+# and the ground.
 GO2_POSTURE_LIMITS = mdp.PostureLimitsCfg(
     hip_x=0.1934,
     hip_z=0.0095,
@@ -33,6 +44,12 @@ GO2_POSTURE_LIMITS = mdp.PostureLimitsCfg(
     trunk_half_length=0.3762 / 2,
     trunk_half_height=0.114 / 2,
     ground_clearance=0.02,
+    head_points=(
+        (0.293, -0.060, 0.047),  # chin (LiDAR) sphere
+        (PLATE_FRONT_X, PLATE_Z_RANGE[0], 0.0),  # plate bottom edge, front
+        (PLATE_FRONT_X - PLATE_THICKNESS, PLATE_Z_RANGE[0], 0.0),  # plate bottom edge, back
+    ),
+    head_clearance=0.02,
 )
 # Base height of the default joint pose under Kp = 25, Kd = 0.5 (measured).
 GO2_NOMINAL_HEIGHT = 0.27
@@ -76,7 +93,7 @@ class Go2LocoFlatEnvCfg(UnitreeGo2FlatEnvCfg):
                 lin_vel_x=(0.0, 0.6),
                 lin_vel_y=(-0.2, 0.2),
                 ang_vel_z=(-1.0, 1.0),
-                base_pitch=(math.radians(5), math.radians(30)),
+                base_pitch=(math.radians(3), math.radians(26)),
             ),
             limits=GO2_POSTURE_LIMITS,
             nominal_height=GO2_NOMINAL_HEIGHT,
@@ -95,7 +112,7 @@ class Go2LocoFlatEnvCfg(UnitreeGo2FlatEnvCfg):
         self.rewards.undesired_contacts = RewTerm(
             func=mdp.undesired_contacts,
             weight=-1.0,
-            params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_(hip|thigh|calf)"), "threshold": 1.0},
+            params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=[".*_(hip|thigh|calf)", "Head_.*"]), "threshold": 1.0},
         )
         # falls: an explicit penalty, and no stepping in place when asked to stand still
         self.rewards.termination_penalty = RewTerm(func=mdp.is_terminated, weight=-200.0)
@@ -143,6 +160,30 @@ class Go2LocoFlatRealEnvCfg(Go2LocoFlatEnvCfg):
     def __post_init__(self):
         super().__post_init__()
 
+        # robot with the push plate in front of its chin (part of the base body); the locomotion
+        # policy learns with its mass and geometry, and the head force below acts on it
+        self.scene.robot = replace(UNITREE_GO2_PLATE_CFG, prim_path="{ENV_REGEX_NS}/Robot")
+        # falls: the base contact sensor cannot tell the trunk from the plate, so detect trunk-ground
+        # contact geometrically; the plate (or the chin) near the ground is penalized, not a fall
+        self.terminations.base_contact = None
+        self.terminations.trunk_on_ground = DoneTerm(
+            func=mdp.trunk_touches_ground,
+            params={"half_extents": (GO2_POSTURE_LIMITS.trunk_half_length, 0.0468, GO2_POSTURE_LIMITS.trunk_half_height)},
+        )
+        self.terminations.bad_orientation = DoneTerm(func=mdp.bad_orientation, params={"limit_angle": math.radians(70)})
+        x0, x1 = PLATE_FRONT_X - PLATE_THICKNESS, PLATE_FRONT_X
+        zb, hw = PLATE_Z_RANGE[0], PLATE_WIDTH / 2
+        self.rewards.plate_near_ground = RewTerm(
+            func=mdp.points_near_ground,
+            weight=-1.0,
+            params={"points": tuple((x, y, zb) for x in (x0, x1) for y in (-hw, hw)), "clearance": 0.01},
+        )
+        # Isaac Lab's DC motor model instead of Newton-native actuators: native actuators let the
+        # physics run all substeps in one call, so actions are applied once per policy step and the
+        # per-substep command delay below would not work (the pushing env needs the same for its
+        # 50 Hz low-level loop)
+        self.sim.use_newton_actuators = False
+
         # observations: no base linear velocity for the actor (not measured on the EDU)
         self.observations.policy.base_lin_vel = None
         self.observations.critic = CriticObsCfg()
@@ -185,8 +226,8 @@ class Go2LocoFlatRealEnvCfg(Go2LocoFlatEnvCfg):
                 "command_name": "base_velocity",
                 "force_range": (0.0, 20.0),
                 "lateral_ratio": 0.3,
-                "contact_x": 0.30,
-                "contact_z_range": (-0.03, 0.08),
+                "contact_x": PLATE_FRONT_X,
+                "contact_z_range": PLATE_Z_RANGE,
                 "active_prob_nose_down": 0.7,
                 "active_prob_other": 0.25,
                 "asset_cfg": SceneEntityCfg("robot", body_names="base"),

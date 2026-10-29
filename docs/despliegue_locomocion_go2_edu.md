@@ -4,9 +4,17 @@ Especificación para correr la política `Go2Push-Loco-Flat-Real-v0` en el robot
 `unitree_sdk2` (modo bajo nivel, `LowCmd`). Valores tomados de la configuración guardada con el
 entrenamiento (`logs/rsl_rl/go2_loco_flat_real/<run>/params/env.yaml`).
 
-Política entrenada: `2026-10-28_20-42-33_1c2_real/model_2999.pt`; exportada en
-`exported/policy.onnx` y `exported/policy.pt` (TorchScript). Red: MLP 256-256-128 (ELU),
-salida determinista (media de la gaussiana), sin normalización de observaciones.
+Política vigente: `policies/locomotion/` (reentrenada con la placa en la barbilla; el run de
+origen está en `policies/locomotion/README.md`). Formatos: `policy.pt` (TorchScript) y
+`policy.onnx`. Red: MLP 256-256-128 (ELU), salida determinista (media de la gaussiana), sin
+normalización de observaciones.
+
+## Placa de empuje
+
+Frente a la parte inferior de la cabeza (la "barbilla" donde va el LiDAR), debajo de la cámara:
+cara frontal en x = 0.38 m, z de −0.115 a −0.015 m (marco del cuerpo), 0.22 m de ancho, 12 mm de
+espesor. La cámara queda libre; el LiDAR queda tapado hacia el frente. La política se entrenó con
+esta placa (masa y geometría) y con una fuerza de resistencia de 0–20 N aplicada sobre ella.
 
 ## Lazo de control
 
@@ -15,7 +23,7 @@ salida determinista (media de la gaussiana), sin normalización de observaciones
 | Frecuencia de la política | **50 Hz** (20 ms) |
 | Control articular | PD en cada motor, **Kp = 25 N·m/rad, Kd = 0.5 N·m·s/rad**, `tau_ff = 0`, `dq_des = 0` |
 | Objetivo articular | `q_des = q_default + 0.25 * a` (sin recorte de la acción) |
-| Retardo tolerado | 0–20 ms entre la observación y la aplicación del objetivo (entrenado así) |
+| Retardo tolerado | 0–20 ms entre la observación y la aplicación del objetivo, uniforme en pasos de 5 ms (entrenado así) |
 | Límites de torque (modelo) | cadera y muslo 23.7 N·m, rodilla 45.43 N·m |
 
 En el robot real el PD lo ejecuta el driver del motor: en cada `LowCmd` se envían `q = q_des`,
@@ -69,8 +77,9 @@ agrega nada.
   wz ±1.0; cerca de los límites de postura la velocidad útil es menor.
 - `h` [m]: altura del origen del cuerpo sobre el piso. Postura nominal 0.27 m.
 - `pitch` [rad]: **positivo = nariz abajo** (`pitch = asin(g_b,x)` con la gravedad proyectada).
-- Región alcanzable (márgenes incluidos): h 0.136–0.379 m con el cuerpo nivelado; pitch hasta
-  ±40° a media altura y 0° en los extremos de h. Comandos fuera de esa región no se entrenaron:
+- Región alcanzable (márgenes incluidos): h 0.136–0.379 m con el cuerpo nivelado; nariz arriba
+  hasta ~38° y **nariz abajo hasta ~26°** a media altura (la barbilla y la placa quedan a ≥ 2 cm
+  del piso); 0° en los extremos de h. Comandos fuera de esa región no se entrenaron:
   el módulo superior debe recortarlos con `posture_slack` (`src/go2_push/tasks/locomotion/mdp/commands.py`).
 
 ## Arranque seguro (sugerido)
