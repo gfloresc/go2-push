@@ -13,13 +13,13 @@ clip_actions: null
 check_for_nan: true
 save_interval: 50
 experiment_name: go2_loco_flat_real
-run_name: 1g_barehead
+run_name: 1i_friction
 logger: tensorboard
 neptune_project: isaaclab
 wandb_project: isaaclab
 resume: false
 load_run: .*
-load_checkpoint: /home/gerardo/proyectos/go2-push/logs/rsl_rl/go2_loco_flat_real/2026-10-28_23-32-07_1f_chinplate/model_2999.pt
+load_checkpoint: /home/gerardo/proyectos/go2-push/logs/rsl_rl/go2_loco_flat_real/2026-10-30_02-48-54_1h_tracking/model_5997.pt
 class_name: OnPolicyRunner
 actor:
   class_name: MLPModel

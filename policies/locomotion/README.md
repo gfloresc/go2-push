@@ -1,10 +1,22 @@
-# Política de locomoción vigente
+# Locomoción 1i (vigente; la 1g está en `policies/locomotion_1g/`, con ella se entrenó el empuje 3d)
 
-- Tarea: `Go2Push-Loco-Flat-Real-v0` (sin placa: empuja con la cabeza; comandos vx, vy, wz, h, pitch).
-- Run de origen: `2026-10-29_14-54-24_1g_barehead`, checkpoint `model_4498.pt` (1500 iteraciones desde la 1f
-  `2026-10-28_23-32-07_1f_chinplate/model_2999.pt`, 4096 entornos, 20 min).
-- Exportada: `policy.pt` (TorchScript) y `policy.onnx` (+ `policy.onnx.data`); configuración en `env.yaml` y `agent.yaml`.
-- Evaluación en la rejilla de posturas, sin perturbaciones (caídas / |e_vx| al caminar / |e_wz| al girar):
-  Newton 10 de 2040 (todas en los primeros 2 s), 0.07 m/s, 0.22 rad/s; PhysX 0 de 2040, 0.07 m/s, 0.20 rad/s.
-  Nariz abajo alcanzable hasta ~32 grados.
-- Especificación de despliegue: `docs/despliegue_locomocion_go2_edu.md`.
+- Run: `2026-10-30_03-20-37_1i_friction/model_7496.pt` (1h: 1500 it desde 1g; 1i: 1500 it desde 1h, 4096 entornos, ~22 min c/u).
+- 1h: sin fuerza en la cabeza mientras retrocede; seguimiento de velocidad más estricto (std 0.35, giro peso 1.0).
+- 1i: fricción seca articular 0–0.3 N·m y armadura 0.005–0.02 (como el modelo de Unitree), piso con
+  fricción desde 0.2, 25 % de comandos lentos.
+
+Isaac Lab (Newton, rejilla de posturas): caídas 1/2040; |e_vx| 0.06 m/s avanzando 0.5 y retrocediendo
+0.4; |e_wz| 0.11 rad/s girando; |e_h| 0.5 cm; |e_pitch| 0.7°.
+
+MuJoCo (modelo de Unitree sin cambios, `deploy/sim/sim2sim_suite.sh`, 3 corridas):
+
+| Comando | 1g | 1i (fricción 0.4 / 0.8) |
+|---|---|---|
+| vx 0.5 / 1.0 | 0.49 / 0.96 | 0.49 / 0.99 |
+| vx −0.4 | 0.00 | −0.38 / −0.32 |
+| vy 0.4 | 0.18–0.25 | 0.34 / 0.30 |
+| wz 1.0 | 0.25–0.69 | 0.79 / 0.74 |
+| empuje h 0.20, 10°, vx 0.3 | 0.22–0.26 | 0.30 / 0.28 |
+| vx −0.2 | 0.00 | 0.00 (sigue sin pasos cortos hacia atrás) |
+
+Postura: error medio 0.2 cm y 0.2°. Sin caídas ni paros.

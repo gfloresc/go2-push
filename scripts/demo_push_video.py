@@ -144,7 +144,7 @@ def main():
 
         shape = frames[0].shape
         intro = title_card(shape, [("Go2: empuje de cajas con la cabeza", FONT_T),
-                                   ("Política jerárquica RL (empuje 10 Hz + locomoción 50 Hz), etapa 3d", FONT),
+                                   ("Política jerárquica RL (empuje 10 Hz + locomoción 50 Hz), etapa 3e", FONT),
                                    (f"{len(boxes)} cajas de distintos tamaños y masas, meta con posición y orientación", FONT)])
         frames = [intro] * int(3.0 * FPS) + frames
         import imageio.v2 as imageio

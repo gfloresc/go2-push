@@ -194,6 +194,7 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
         # events: locomotion-specific disturbances off; box randomization and placement
         self.events.head_push_resistance = None
         self.events.push_robot = None
+        self.events.clear_head_force = None
         self.events.reset_base.params["pose_range"] = {"yaw": (-math.pi, math.pi)}
         self.events.box_mass = EventTerm(
             func=mdp.randomize_rigid_body_mass,

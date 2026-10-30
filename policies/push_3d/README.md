@@ -1,4 +1,4 @@
-# Política de empuje vigente, etapa 3d (cabeza sin placa, 10 cm / 8 grados, menos vuelcos)
+# Política de empuje etapa 3d (sobre locomoción 1g; reemplazada por la 3e, ver push_3e)
 
 - Tarea `Go2Push-PushRobust-Flat-v0`, run `2026-10-29_19-41-29_3d_robust`, checkpoint `model_7496.pt`
   (2000 iteraciones desde la 3c, 2048 entornos, 78 min). Locomoción congelada: 1g (sin placa).

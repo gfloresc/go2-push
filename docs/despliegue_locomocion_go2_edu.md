@@ -9,6 +9,11 @@ origen está en `policies/locomotion/README.md`). Formatos: `policy.pt` (TorchSc
 `policy.onnx`. Red: MLP 256-256-128 (ELU), salida determinista (media de la gaussiana), sin
 normalización de observaciones.
 
+Versión vigente: **1i**. Además de lo de la 1g, se entrenó con fricción seca articular 0–0.3 N·m,
+armadura 0.005–0.02 kg·m², fricción de piso 0.2–1.25, sin fuerza en la cabeza al caminar hacia
+atrás y 25 % de comandos lentos. Con eso camina hacia atrás y gira en MuJoCo (modelo de Unitree);
+la 1g queda en `policies/locomotion_1g/`. Código de despliegue: `deploy/` (ver `deploy/README.md`).
+
 ## Empuje con la cabeza
 
 Sin herramientas en el robot: el objeto se empuja con la cabeza (cámara y barbilla con el LiDAR).
@@ -88,5 +93,7 @@ agrega nada.
 1. Robot colgado: verificar orden y signos de articulaciones con movimientos pequeños.
 2. Interpolar de la postura actual a `q_default` en ~2 s con el mismo PD antes de activar la política.
 3. Activar la política con comando `(0, 0, 0, 0.27, 0)` y el robot en el piso.
-4. Paro de emergencia: si |roll| o |pitch − pitch_cmd| > 45°, pasar a modo amortiguado
-   (`kp = 0`, `kd` alto).
+4. Paro de emergencia (implementado en `deploy/go2_deploy/controller.py`, modo amortiguado
+   `kp = 0`, `kd = 3`, se queda enganchado): inclinación > 50°, `LowState` con más de 100 ms,
+   acción no finita, o, con postura nominal comandada, una articulación a más de 1.0 rad de
+   `q_default` durante 1.5 s (pata atorada).
