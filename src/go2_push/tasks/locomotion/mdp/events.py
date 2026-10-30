@@ -56,3 +56,23 @@ def head_push_resistance(
         env_ids=env_ids,
         is_global=False,
     )
+
+
+def clear_head_force_when_backing(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor | slice,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names="base"),
+):
+    """Remove the head resistance while the command walks backward: an object never pulls the head."""
+    asset = env.scene[asset_cfg.name]
+    if env_ids is None or isinstance(env_ids, slice):
+        env_ids = torch.arange(env.num_envs, device=asset.device)
+    backing = env.command_manager.get_command(command_name)[env_ids, 0] < 0.0
+    ids = env_ids[backing]
+    if len(ids) == 0:
+        return
+    zeros = torch.zeros(len(ids), 1, 3, device=asset.device)
+    asset.permanent_wrench_composer.set_forces_and_torques_index(
+        forces=zeros, torques=zeros, positions=zeros, body_ids=asset_cfg.body_ids, env_ids=ids, is_global=False
+    )

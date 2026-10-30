@@ -218,6 +218,16 @@ class Go2LocoFlatRealEnvCfg(Go2LocoFlatEnvCfg):
                 "asset_cfg": SceneEntityCfg("robot", body_names="base"),
             },
         )
+        self.events.clear_head_force = EventTerm(
+            func=mdp.clear_head_force_when_backing,
+            mode="interval",
+            interval_range_s=(0.1, 0.1),
+            params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot", body_names="base")},
+        )
+        # stage 1h: tighter velocity tracking (slow and backward commands were ignored, turning was weak)
+        self.rewards.track_lin_vel_xy_exp.params["std"] = 0.35
+        self.rewards.track_ang_vel_z_exp.params["std"] = 0.35
+        self.rewards.track_ang_vel_z_exp.weight = 1.0
         # pushes every 5-10 s
         self.events.push_robot = EventTerm(
             func=mdp.push_by_setting_velocity,

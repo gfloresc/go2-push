@@ -67,6 +67,12 @@ class Sim:
                 for g in range(self.m.ngeom):
                     if self.m.geom_bodyid[g] == self.m.body(f"{name}_calf").id and self.m.geom_priority[g] > 0:
                         self.m.geom_friction[g, 0] = args.foot_friction
+        if args.foot_condim is not None:
+            for g in range(self.m.ngeom):
+                if self.m.geom_priority[g] > 0:  # the four feet
+                    self.m.geom_condim[g] = args.foot_condim
+        if args.joint_frictionloss is not None:
+            self.m.dof_frictionloss[6:] = args.joint_frictionloss
         # start lying on the ground, facing +x
         self.d.qpos[:3], self.d.qpos[3:7] = [0, 0, 0.12], [1, 0, 0, 0]
         self.jq = [self.m.jnt_qposadr[self.m.actuator_trnid[i, 0]] for i in range(12)]
@@ -121,6 +127,8 @@ def main():
     p.add_argument("--duration", type=float, default=60.0)
     p.add_argument("--dt", type=float, default=0.005)
     p.add_argument("--foot_friction", type=float, default=None, help="default: Unitree model (0.4)")
+    p.add_argument("--foot_condim", type=int, default=None, help="3: no rolling/torsional foot friction (default 6)")
+    p.add_argument("--joint_frictionloss", type=float, default=None, help="default: Unitree model (0.2 N m)")
     p.add_argument("--box", type=float, nargs=4, default=None, metavar=("DX", "DY", "DZ", "MASS"))
     p.add_argument("--box_xy", type=float, nargs=2, default=(0.8, 0.0))
     p.add_argument("--box_friction", type=float, default=0.5)
