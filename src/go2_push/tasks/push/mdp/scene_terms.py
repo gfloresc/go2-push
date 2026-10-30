@@ -12,10 +12,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import isaaclab.sim as sim_utils
 import isaaclab.utils.math as math_utils
 from isaaclab.managers import CommandTerm, CommandTermCfg, SceneEntityCfg
 from isaaclab.markers import VisualizationMarkers
-from isaaclab.markers.config import POSITION_GOAL_MARKER_CFG
+from isaaclab.markers import VisualizationMarkersCfg
 from isaaclab.utils import configclass
 
 if TYPE_CHECKING:
@@ -60,15 +61,29 @@ class BoxGoalCommand(CommandTerm):
     def _set_debug_vis_impl(self, debug_vis: bool):
         if debug_vis:
             if not hasattr(self, "goal_visualizer"):
-                marker_cfg = POSITION_GOAL_MARKER_CFG.copy()
-                marker_cfg.prim_path = "/Visuals/Command/box_goal"
-                self.goal_visualizer = VisualizationMarkers(marker_cfg)
+                # goal pose as the box footprint on the floor (position and orientation)
+                self.goal_visualizer = VisualizationMarkers(
+                    VisualizationMarkersCfg(
+                        prim_path="/Visuals/Command/box_goal",
+                        markers={
+                            "footprint": sim_utils.CuboidCfg(
+                                size=(1.0, 1.0, 1.0),
+                                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.2, 0.6, 0.35)),
+                            )
+                        },
+                    )
+                )
             self.goal_visualizer.set_visibility(True)
         elif hasattr(self, "goal_visualizer"):
             self.goal_visualizer.set_visibility(False)
 
     def _debug_vis_callback(self, event):
-        self.goal_visualizer.visualize(self.goal_w)
+        pos = self.goal_w.clone()
+        pos[:, 2] = 0.003
+        quat = math_utils.quat_from_euler_xyz(torch.zeros_like(self.goal_yaw), torch.zeros_like(self.goal_yaw), self.goal_yaw)
+        scales = self.box_size.clone()
+        scales[:, 2] = 0.006
+        self.goal_visualizer.visualize(translations=pos, orientations=quat, scales=scales)
 
 
 @configclass

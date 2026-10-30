@@ -270,3 +270,22 @@ class Go2PushPreciseFlatEnvCfg(Go2PushPoseFlatEnvCfg):
         # faster: a larger cost per second and a larger bonus for the time left
         self.rewards.time.weight = -1.0
         self.rewards.success.params["time_bonus"] = 2.0
+
+
+@configclass
+class Go2PushRobustFlatEnvCfg(Go2PushPreciseFlatEnvCfg):
+    """Stage 3d: fewer tipped boxes, head-only contact and finer final orientation.
+
+    Starts from the stage-3c policy at its final tolerances (10 cm / 8 deg).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        cur = self.curriculum.goal_yaw.params
+        cur["start_tol_deg"], cur["start_pos_tol"] = cur["end_tol_deg"], cur["end_pos_tol"]
+        # tilt of the box before it tips over, and a stronger push for head-only contact
+        self.rewards.box_tilt = RewTerm(func=mdp.box_tilt_cost, weight=-50.0)
+        self.rewards.body_contact.weight = -10.0
+        # fine orientation near the goal, with more time for it
+        self.rewards.yaw_near_goal = RewTerm(func=mdp.box_yaw_near_goal, weight=1.0)
+        self.episode_length_s = 50.0

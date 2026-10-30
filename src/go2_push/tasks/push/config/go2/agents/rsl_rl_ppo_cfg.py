@@ -41,3 +41,13 @@ class Go2PushPreciseFlatPPORunnerCfg(Go2PushFlatPPORunnerCfg):
         super().__post_init__()
         self.experiment_name = "go2_push_precise_flat"
         self.max_iterations = 2000
+
+
+@configclass
+class Go2PushRobustFlatPPORunnerCfg(Go2PushFlatPPORunnerCfg):
+    """Stage 3d: continued from the stage-3c policy (pass its checkpoint with --checkpoint)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "go2_push_robust_flat"
+        self.max_iterations = 2000

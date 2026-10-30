@@ -283,6 +283,20 @@ def low_posture_cost(env, h_ref: float = 0.22, action_name: str = "joint_pos") -
     return torch.square((h_ref - h_cmd).clamp(min=0.0))
 
 
+def box_tilt_cost(env, free_deg: float = 5.0, box_cfg=SceneEntityCfg("box")) -> torch.Tensor:
+    """Squared box tilt [rad^2] beyond ``free_deg``: warns before the box tips over."""
+    box = env.scene[box_cfg.name]
+    up = math_utils.quat_apply(box.data.root_quat_w.torch, torch.tensor([[0.0, 0.0, 1.0]], device=env.device).expand(env.num_envs, 3))
+    tilt = torch.acos(up[:, 2].clamp(-1.0, 1.0))
+    return torch.square((tilt - math.radians(free_deg)).clamp(min=0.0))
+
+
+def box_yaw_near_goal(env, near: float = 0.2, std: float = 0.15, command_name: str = "box_goal") -> torch.Tensor:
+    """Dense yaw alignment reward once the box is within ``near`` [m] of the goal (fine adjustment)."""
+    close = box_goal_distance(env, command_name) < near
+    return torch.exp(-box_yaw_error(env, command_name).abs() / std) * close
+
+
 class box_yaw_progress(ManagerTermBase):
     """Decrease of the box-goal yaw error per second [rad/s] (with the box symmetry)."""
 

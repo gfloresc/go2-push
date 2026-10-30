@@ -40,7 +40,7 @@ import torch
 import isaaclab.utils.math as math_utils
 
 import go2_push.tasks  # noqa: F401
-from go2_push.tasks.push.mdp import box_body_contact, box_goal_distance, box_push_force, box_yaw_error
+from go2_push.tasks.push.mdp import BOX_BODY_PARTS, box_body_contact, box_goal_distance, box_push_force, box_yaw_error
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import resolve_task_config
 
@@ -82,11 +82,18 @@ def main():
         frames, viz = [], None
         if args_cli.video:
             viz = next(v for v in base.sim.visualizers if hasattr(v, "render_rgb_array"))
-            cam = robot.data.root_pos_w.torch[0].cpu().numpy().copy()
+            goal_term = base.command_manager.get_term("box_goal")
+
+            def cam_target():
+                # midpoint between the robot and the goal keeps robot, box and goal in view
+                return 0.5 * (robot.data.root_pos_w.torch[0] + goal_term.goal_w[0]).cpu().numpy()
+
+            cam = cam_target()
         act = base.action_manager.get_term("joint_pos")
         cmd_sum = torch.zeros(5, device=dev)
         cmd_sq = torch.zeros(5, device=dev)
         cmd_n = 0
+        part_steps = None  # steps with each trunk/leg body touching the box
         obs = env.get_observations()
         with torch.inference_mode():
             for step in range(int(base.max_episode_length)):
@@ -94,6 +101,8 @@ def main():
                 dist, yaw_err = box_goal_distance(base), box_yaw_error(base).abs()
                 obs, _, dones, _ = env.step(policy(obs))
                 body = box_body_contact(base) > 0
+                fb = base.scene["box_contact_body"].data.force_matrix_w.torch[:, 0].norm(dim=-1) > 1.0
+                part_steps = (fb & ~done.unsqueeze(1)).sum(0) + (0 if part_steps is None else part_steps)
                 pushing = ~done & (box_push_force(base) > 1.0)
                 if pushing.any():
                     c = act.processed_actions[pushing]
@@ -111,10 +120,9 @@ def main():
                 res["final_yaw"] = torch.where(ended, yaw_err, res["final_yaw"])
                 done |= ended
                 if viz is not None:
-                    pr = robot.data.root_pos_w.torch[0].cpu().numpy()
-                    cam = 0.9 * cam + 0.1 * pr
-                    look = cam + np.array([0.4, 0.0, -0.1])
-                    base.sim.set_camera_view(tuple(look + np.array([-1.3, -2.1, 1.2])), tuple(look))
+                    cam = 0.95 * cam + 0.05 * cam_target()
+                    look = cam * np.array([1.0, 1.0, 0.0]) + np.array([0.0, 0.0, 0.15])
+                    base.sim.set_camera_view(tuple(look + np.array([-1.6, -2.6, 2.0])), tuple(look))
                     f = viz.render_rgb_array()
                     if f is not None:
                         frames.append(np.asarray(f)[..., :3])
@@ -154,6 +162,11 @@ def main():
             print(f"[EVAL] commands while the head pushes the box (mean +- std): vx {m[0]:.2f}+-{sd[0]:.2f} m/s, "
                   f"vy {m[1]:+.2f}+-{sd[1]:.2f}, wz {m[2]:+.2f}+-{sd[2]:.2f} rad/s, h {m[3]:.3f}+-{sd[3]:.3f} m, "
                   f"pitch {math.degrees(m[4]):+.1f}+-{math.degrees(sd[4]):.1f} deg (nose down > 0)")
+        if part_steps is not None:
+            # PhysX keeps the filter order; Newton orders the columns by body index
+            names = BOX_BODY_PARTS if "physx" in " ".join(hydra_args) else [f"body{j}" for j in range(len(part_steps))]
+            print("[EVAL] robot-steps with a trunk/leg body on the box: "
+                  + ", ".join(f"{nm} {int(c)}" for nm, c in zip(names, part_steps.tolist())))
         if frames:
             import imageio.v2 as imageio
 
