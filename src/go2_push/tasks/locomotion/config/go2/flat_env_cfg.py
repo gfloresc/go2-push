@@ -184,8 +184,15 @@ class Go2LocoFlatRealEnvCfg(Go2LocoFlatEnvCfg):
         )
 
         # dynamics randomization
-        self.events.physics_material.params["static_friction_range"] = (0.3, 1.25)
-        self.events.physics_material.params["dynamic_friction_range"] = (0.25, 1.0)
+        # stage 1i: lower floor friction (a front foot slipped into a split in MuJoCo at 0.4)
+        self.events.physics_material.params["static_friction_range"] = (0.2, 1.25)
+        self.events.physics_material.params["dynamic_friction_range"] = (0.15, 1.0)
+        # stage 1i: motor dry friction and rotor inertia (unitree_mujoco: 0.2 N m, 0.01 kg m^2)
+        self.events.joint_friction = EventTerm(
+            func=mdp.randomize_joint_friction_armature,
+            mode="startup",
+            params={"friction_range": (0.0, 0.3), "armature_range": (0.005, 0.02), "asset_cfg": SceneEntityCfg("robot")},
+        )
         self.events.add_base_mass.params = {
             "asset_cfg": SceneEntityCfg("robot", body_names="base"),
             "mass_distribution_params": (-1.0, 2.5),
@@ -228,6 +235,8 @@ class Go2LocoFlatRealEnvCfg(Go2LocoFlatEnvCfg):
         self.rewards.track_lin_vel_xy_exp.params["std"] = 0.35
         self.rewards.track_ang_vel_z_exp.params["std"] = 0.35
         self.rewards.track_ang_vel_z_exp.weight = 1.0
+        # stage 1i: slow commands so the policy also takes short steps
+        self.commands.base_velocity.rel_slow_envs = 0.25
         # pushes every 5-10 s
         self.events.push_robot = EventTerm(
             func=mdp.push_by_setting_velocity,

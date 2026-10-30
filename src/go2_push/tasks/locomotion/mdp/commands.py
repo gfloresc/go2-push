@@ -143,6 +143,10 @@ class PostureVelocityCommand(UniformVelocityCommand):
         turn_in_place = torch.rand(n, device=self.device) < self.cfg.rel_turn_in_place
         push_vel[:, :2] *= (~turn_in_place).unsqueeze(1)
         vel = torch.where(push.unsqueeze(1), push_vel, vel)
+        # slow commands (short steps), otherwise rare once scaled by the posture slack
+        slow = ~push & (torch.rand(n, device=self.device) < self.cfg.rel_slow_envs)
+        slow_scale = torch.empty(n, device=self.device).uniform_(*self.cfg.slow_scale_range)
+        vel = torch.where(slow.unsqueeze(1), vel * slow_scale.unsqueeze(1), vel)
         # scale velocities down near the boundary of the reachable set
         scale = (posture_slack(h, pitch, self.cfg.limits) / self.cfg.full_speed_slack).clamp(0.0, 1.0)
         vel[:, :2] *= scale.unsqueeze(1)
@@ -193,6 +197,10 @@ class PostureVelocityCommandCfg(UniformVelocityCommandCfg):
     """Base height of the nominal standing posture [m]."""
     rel_nominal_posture_envs: float = 0.15
     """Probability of commanding the nominal posture."""
+    rel_slow_envs: float = 0.0
+    """Fraction of non-pushing envs whose velocities are scaled by :attr:`slow_scale_range`."""
+    slow_scale_range: tuple[float, float] = (0.1, 0.5)
+    """Scale range for slow commands."""
     full_speed_slack: float = 0.025
     """Posture slack [m] above which the full velocity range is allowed."""
     min_yaw_scale: float = 0.3

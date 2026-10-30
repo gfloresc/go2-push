@@ -1,8 +1,10 @@
 """Low-level Go2 controller over unitree_sdk2 (DDS). The same code drives unitree_mujoco and the robot.
 
 States: PASSIVE (damping) -> STAND (ramp to the default pose) -> POLICY -> DAMP (emergency, latched).
-Safety: DAMP when the trunk tilts more than ``max_tilt_deg``, when LowState stops arriving, or when the
-policy output is not finite.
+Safety: DAMP when the trunk tilts more than ``max_tilt_deg``, when LowState stops arriving, when the
+policy output is not finite, or when, with the nominal posture commanded, a joint stays more than
+``max_joint_dev`` rad from the default pose for ``stuck_time`` s (a leg trapped in a split: 1.16 rad
+in sim2sim; walking at the nominal posture stays below 0.8 rad, other postures reach 1.15 rad).
 """
 
 import math
@@ -24,10 +26,11 @@ POS_STOP, VEL_STOP = 2.146e9, 16000.0  # "no position/velocity target" in LowCmd
 
 class Go2Controller:
     def __init__(self, policy_path, stand_time=2.5, stand_kp=40.0, stand_kd=1.0, damp_kd=3.0,
-                 max_tilt_deg=50.0, state_timeout=0.1):
+                 max_tilt_deg=50.0, state_timeout=0.1, max_joint_dev=1.0, stuck_time=1.5):
         self.policy = LocomotionPolicy(policy_path)
         self.stand_time, self.stand_kp, self.stand_kd, self.damp_kd = stand_time, stand_kp, stand_kd, damp_kd
         self.max_tilt, self.state_timeout = math.radians(max_tilt_deg), state_timeout
+        self.max_joint_dev, self.stuck_time, self.dev_since = max_joint_dev, stuck_time, None
         self.crc = CRC()
         self.cmd = unitree_go_msg_dds__LowCmd_()
         self.cmd.head[0], self.cmd.head[1], self.cmd.level_flag = 0xFE, 0xEF, 0xFF
@@ -90,6 +93,15 @@ class Go2Controller:
                 self.set_mode(DAMP, f"(LowState is {1000 * age:.0f} ms old)")
             elif self.mode == POLICY and tilt > self.max_tilt:
                 self.set_mode(DAMP, f"(tilt {math.degrees(tilt):.0f} deg)")
+        nominal = abs(self.command[3] - C.NOMINAL_HEIGHT) < 0.04 and abs(self.command[4]) < 0.1
+        if self.mode == POLICY and nominal:
+            dev = np.abs(q[C.SDK_TO_POLICY] - C.Q_DEFAULT).max()
+            now = time.monotonic()
+            self.dev_since = (self.dev_since or now) if dev > self.max_joint_dev else None
+            if self.dev_since is not None and now - self.dev_since > self.stuck_time:
+                self.set_mode(DAMP, f"(joint {dev:.2f} rad from the default pose for {self.stuck_time} s)")
+        else:
+            self.dev_since = None
 
         q_des, kp, kd, obs, act = None, 0.0, self.damp_kd, None, None
         if self.mode == STAND:

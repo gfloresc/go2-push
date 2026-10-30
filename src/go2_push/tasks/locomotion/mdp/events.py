@@ -76,3 +76,26 @@ def clear_head_force_when_backing(
     asset.permanent_wrench_composer.set_forces_and_torques_index(
         forces=zeros, torques=zeros, positions=zeros, body_ids=asset_cfg.body_ids, env_ids=ids, is_global=False
     )
+
+
+def randomize_joint_friction_armature(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor | slice,
+    friction_range: tuple[float, float],
+    armature_range: tuple[float, float],
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+):
+    """Sample dry joint friction [N m] and armature [kg m^2] per joint (startup).
+
+    Newton applies the friction as an absolute torque (MuJoCo ``frictionloss``); unlike
+    ``randomize_joint_parameters`` this leaves the viscous friction untouched. PhysX reads the same
+    value as a unitless coefficient, so disable this term for PhysX checks.
+    """
+    asset = env.scene[asset_cfg.name]
+    if env_ids is None or isinstance(env_ids, slice):
+        env_ids = torch.arange(env.num_envs, device=asset.device)
+    shape = (len(env_ids), asset.num_joints)
+    friction = torch.empty(shape, device=asset.device).uniform_(*friction_range)
+    armature = torch.empty(shape, device=asset.device).uniform_(*armature_range)
+    asset.write_joint_friction_coefficient_to_sim_index(joint_friction_coeff=friction, env_ids=env_ids)
+    asset.write_joint_armature_to_sim_index(armature=armature, env_ids=env_ids)
