@@ -1,0 +1,32 @@
+"""Constants shared by the deployment code. Values come from the training configs
+(``policies/locomotion/env.yaml`` and ``policies/push_3d/env.yaml``); see
+``docs/despliegue_locomocion_go2_edu.md``."""
+
+import numpy as np
+
+# unitree_sdk2 / LowCmd motor order (also the MuJoCo actuator order)
+SDK_JOINTS = ["FR_hip", "FR_thigh", "FR_calf", "FL_hip", "FL_thigh", "FL_calf",
+              "RR_hip", "RR_thigh", "RR_calf", "RL_hip", "RL_thigh", "RL_calf"]
+# policy order (GO2_JOINT_ORDER in flat_env_cfg.py)
+POLICY_JOINTS = ["FL_hip", "FL_thigh", "FL_calf", "FR_hip", "FR_thigh", "FR_calf",
+                 "RL_hip", "RL_thigh", "RL_calf", "RR_hip", "RR_thigh", "RR_calf"]
+SDK_TO_POLICY = np.array([SDK_JOINTS.index(j) for j in POLICY_JOINTS])  # x_pol = x_sdk[SDK_TO_POLICY]
+POLICY_TO_SDK = np.array([POLICY_JOINTS.index(j) for j in SDK_JOINTS])  # x_sdk = x_pol[POLICY_TO_SDK]
+
+Q_DEFAULT = np.array([0.1, 0.8, -1.5, -0.1, 0.8, -1.5, 0.1, 1.0, -1.5, -0.1, 1.0, -1.5])  # policy order
+ACTION_SCALE = 0.25
+KP, KD = 25.0, 0.5
+POLICY_DT = 0.02  # 50 Hz
+
+# hardware joint limits (unitree_mujoco go2.xml), policy order
+_HIP, _FTHIGH, _RTHIGH, _CALF = (-1.0472, 1.0472), (-1.5708, 3.4907), (-0.5236, 4.5379), (-2.7227, -0.83776)
+Q_LIMITS = np.array([_HIP, _FTHIGH, _CALF, _HIP, _FTHIGH, _CALF, _HIP, _RTHIGH, _CALF, _HIP, _RTHIGH, _CALF])
+
+# command (vx, vy, wz, h, pitch) limits used in training (LocomotionPolicyActionCfg)
+NOMINAL_HEIGHT = 0.27
+HEIGHT_RANGE = (0.136, 0.379)
+LIN_VEL_X, LIN_VEL_Y, ANG_VEL_Z = (-0.5, 1.0), (-0.5, 0.5), (-1.0, 1.0)
+FULL_SPEED_SLACK, MIN_YAW_SCALE = 0.025, 0.3
+LIMITS = dict(hip_x=0.1934, hip_z=0.0095, foot_radius=0.0228, leg_min=0.123, leg_max=0.366,
+              trunk_half_length=0.1881, trunk_half_height=0.057, ground_clearance=0.02,
+              head_points=((0.293, -0.06, 0.047),), head_clearance=0.02)
