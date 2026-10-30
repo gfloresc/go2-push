@@ -158,11 +158,17 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
             init_state=RigidObjectCfg.InitialStateCfg(pos=(1.0, 0.0, 0.2)),
         )
 
-        # contact forces on the box per robot part: the head (BOX_PUSH_PARTS, allowed) and the
-        # trunk and front legs (BOX_BODY_PARTS, penalized)
-        self.scene.box_contact = ContactSensorCfg(
+        # contact forces on the box from the head (allowed) and from the trunk and front legs
+        # (penalized), one sensor per group: Newton orders the filter columns by body index, not by
+        # the order of the expressions, so only sums or maxima over a sensor are backend-independent
+        self.scene.box_contact_head = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Box",
-            filter_prim_paths_expr=[f"{{ENV_REGEX_NS}}/Robot/{b}" for b in mdp.BOX_PUSH_PARTS + mdp.BOX_BODY_PARTS],
+            filter_prim_paths_expr=[f"{{ENV_REGEX_NS}}/Robot/{b}" for b in mdp.BOX_PUSH_PARTS],
+            history_length=1,
+        )
+        self.scene.box_contact_body = ContactSensorCfg(
+            prim_path="{ENV_REGEX_NS}/Box",
+            filter_prim_paths_expr=[f"{{ENV_REGEX_NS}}/Robot/{b}" for b in mdp.BOX_BODY_PARTS],
             history_length=1,
         )
 

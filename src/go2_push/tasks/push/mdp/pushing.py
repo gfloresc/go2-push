@@ -42,7 +42,7 @@ def box_yaw_error(env: ManagerBasedEnv, command_name: str = "box_goal", box_cfg=
     return torch.remainder(err + period / 2, period) - period / 2
 
 
-# Filters of the box contact sensor, in this order: the head pushes, the rest must not touch the box
+# Robot bodies in the box contact sensors: the head pushes, the rest must not touch the box
 BOX_PUSH_PARTS = ["Head_upper", "Head_lower"]
 BOX_BODY_PARTS = ["base", "FL_thigh", "FR_thigh", "FL_calf", "FR_calf", "FL_foot", "FR_foot"]
 
@@ -208,13 +208,12 @@ def success_bonus(env, time_bonus: float = 1.0) -> torch.Tensor:
 
 def box_push_force(env) -> torch.Tensor:
     """Contact force [N] between the head (camera head + chin) and the box."""
-    f = env.scene["box_contact"].data.force_matrix_w.torch[:, 0, : len(BOX_PUSH_PARTS)]
-    return f.sum(dim=1).norm(dim=-1)
+    return env.scene["box_contact_head"].data.force_matrix_w.torch[:, 0].sum(dim=1).norm(dim=-1)
 
 
 def box_body_contact(env) -> torch.Tensor:
     """Number of trunk and front-leg bodies touching the box (the box must be pushed with the head)."""
-    f = env.scene["box_contact"].data.force_matrix_w.torch[:, 0, len(BOX_PUSH_PARTS) :].norm(dim=-1)
+    f = env.scene["box_contact_body"].data.force_matrix_w.torch[:, 0].norm(dim=-1)
     return (f > 1.0).float().sum(dim=1)
 
 

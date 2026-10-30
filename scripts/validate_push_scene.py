@@ -78,7 +78,6 @@ def main():
         dev = base.device
         env.reset()
         robot, box = base.scene["robot"], base.scene["box"]
-        box_contact = base.scene["box_contact"]  # filters: [camera head, chin, trunk and front legs...]
         act = base.action_manager.get_term("joint_pos")
         goal = base.command_manager.get_term("box_goal").goal_w
         sizes = box_sizes(base, BOX_SIZES)
@@ -144,8 +143,10 @@ def main():
 
             # bookkeeping (first episode of each env only)
             term = base.termination_manager
-            fm = box_contact.data.force_matrix_w.torch[:, 0].norm(dim=-1)  # (n, filters)
-            fm = torch.stack([fm[:, 2:].max(dim=1).values, fm[:, 0], fm[:, 1]], dim=1)
+            # (Newton orders filter columns by body index: Head_upper comes before Head_lower)
+            fh = base.scene["box_contact_head"].data.force_matrix_w.torch[:, 0].norm(dim=-1)
+            fb = base.scene["box_contact_body"].data.force_matrix_w.torch[:, 0].norm(dim=-1)
+            fm = torch.stack([fb.max(dim=1).values, fh[:, 0], fh[:, 1]], dim=1)
             for k, j in (("body_force", 0), ("camera_force", 1), ("chin_force", 2)):
                 result[k] = torch.where(done, result[k], torch.maximum(result[k], fm[:, j]))
             up_z = math_utils.quat_apply(box.data.root_quat_w.torch, torch.tensor([[0.0, 0.0, 1.0]], device=dev).expand(n, 3))[:, 2]
