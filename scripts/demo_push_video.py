@@ -24,6 +24,7 @@ parser.add_argument("--boxes", type=str, default="0,13,15,2,19,26", help="Env in
 parser.add_argument("--yaw_threshold_deg", type=float, default=8.0)
 parser.add_argument("--pos_threshold", type=float, default=0.10)
 parser.add_argument("--video", type=str, required=True)
+parser.add_argument("--title", type=str, default="Política jerárquica RL (empuje 10 Hz + locomoción 50 Hz), etapa 3e")
 add_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 sys.argv = sys.argv[:1] + hydra_args
@@ -49,8 +50,11 @@ FONT_B = ImageFont.truetype(os.path.join(_TTF, "STIXGeneralBol.ttf"), 30)
 FONT_T = ImageFont.truetype(os.path.join(_TTF, "STIXGeneralBol.ttf"), 46)
 
 
-def caption(img, top, bottom=None):
-    """Semi-transparent bands with the box description (top) and the outcome (bottom)."""
+CAM_COLORS = {"ve la caja": (90, 170, 120), "tapada (estima)": (200, 80, 80), "fuera de vista": (150, 150, 160)}
+
+
+def caption(img, top, bottom=None, cam=None):
+    """Semi-transparent bands with the box description (top), the outcome (bottom) and the camera state."""
     im = Image.fromarray(img).convert("RGBA")
     over = Image.new("RGBA", im.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(over)
@@ -58,6 +62,12 @@ def caption(img, top, bottom=None):
     d.rectangle([0, 0, w, 52], fill=(20, 24, 32, 170))
     d.text((24, 9), top, font=FONT, fill=(240, 240, 240, 255))
     d.text((w - 70, 9), "1×", font=FONT, fill=(200, 200, 200, 255))
+    if cam:
+        txt = f"Cámara: {cam}"
+        tw = d.textlength(txt, font=FONT)
+        d.rectangle([w - tw - 60, 62, w - 16, 104], fill=(20, 24, 32, 170))
+        d.ellipse([w - tw - 50, 74, w - tw - 32, 92], fill=CAM_COLORS[cam] + (255,))
+        d.text((w - tw - 24, 66), txt, font=FONT, fill=(240, 240, 240, 255))
     if bottom:
         d.rectangle([0, h - 56, w, h], fill=(20, 24, 32, 170))
         d.text((24, h - 47), bottom, font=FONT_B, fill=(235, 235, 235, 255))
@@ -120,6 +130,10 @@ def main():
                 last, outcome = None, "Tiempo agotado"
                 for step in range(int(base.max_episode_length)):
                     obs, _, dones, _ = env.step(policy(obs))
+                    cam_state = None
+                    if hasattr(base, "box_camera_occluded") and "Blind" in args_cli.task:
+                        vis = bool(obs["policy"][k, 4] > 0.5)
+                        cam_state = "ve la caja" if vis else ("tapada (estima)" if base.box_camera_occluded[k] > 0 else "fuera de vista")
                     if bool(dones[k]):
                         if term.get_term("success")[k]:
                             outcome = f"Éxito: caja en la meta (±{100 * args_cli.pos_threshold:.0f} cm, ±{args_cli.yaw_threshold_deg:.0f}°) en {(step + 1) * base.step_dt:.1f} s"
@@ -136,7 +150,7 @@ def main():
                     f = viz.render_rgb_array()
                     if f is not None:
                         last = np.asarray(f)[..., :3].copy()
-                        frames.append(caption(last, top))
+                        frames.append(caption(last, top, cam=cam_state))
                 if last is not None:
                     frames += [caption(last, top, outcome)] * int(2.0 * FPS)
                 summary.append((top, outcome))
@@ -144,7 +158,7 @@ def main():
 
         shape = frames[0].shape
         intro = title_card(shape, [("Go2: empuje de cajas con la cabeza", FONT_T),
-                                   ("Política jerárquica RL (empuje 10 Hz + locomoción 50 Hz), etapa 3e", FONT),
+                                   (args_cli.title, FONT),
                                    (f"{len(boxes)} cajas de distintos tamaños y masas, meta con posición y orientación", FONT)])
         frames = [intro] * int(3.0 * FPS) + frames
         import imageio.v2 as imageio
