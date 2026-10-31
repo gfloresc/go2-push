@@ -30,3 +30,11 @@ FULL_SPEED_SLACK, MIN_YAW_SCALE = 0.025, 0.3
 LIMITS = dict(hip_x=0.1934, hip_z=0.0095, foot_radius=0.0228, leg_min=0.123, leg_max=0.366,
               trunk_half_length=0.1881, trunk_half_height=0.057, ground_clearance=0.02,
               head_points=((0.293, -0.06, 0.047),), head_clearance=0.02)
+
+# pushing policy (policies/push_3e): 10 Hz, raw action in [-1, 1]^5 mapped affinely to these ranges
+PUSH_DT = 0.1
+PUSH_ACTION_RANGES = np.array([(-0.3, 0.6), (-0.3, 0.3), (-1.0, 1.0), (0.14, 0.38), (-0.2, 0.6)])
+# camera model used in training (perceived_box_pose): horizontal half FOV, range, memory
+CAM_HALF_FOV, CAM_RANGE, MAX_UNSEEN_TIME = np.radians(60.0), 3.0, 3.0
+# success tolerances of the evaluation
+GOAL_POS_TOL, GOAL_YAW_TOL = 0.10, np.radians(8.0)

@@ -3,13 +3,17 @@
 Uses Unitree's model (unitree_mujoco/unitree_robots/go2/go2.xml), a different simulator and model
 from training. Unlike unitree_mujoco's bridge, the PD from LowCmd is evaluated every physics step
 (as the motor drivers do) instead of once per received command. Optionally adds a box, records a
-follow-camera video and logs the ground truth.
+follow-camera video, logs the ground truth and sends the robot and box poses as a motion capture
+system would (``go2_deploy/mocap.py``). The box geom has the highest priority, so its friction is
+the one used against the floor and the robot.
 
     MUJOCO_GL=egl python sim/mujoco_sim.py --duration 60 --video out.mp4 --log truth.npz
 """
 
 import argparse
 import os
+import socket
+import sys
 import threading
 import time
 
@@ -18,6 +22,9 @@ import numpy as np
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelPublisher, ChannelSubscriber
 from unitree_sdk2py.idl.default import unitree_go_msg_dds__LowState_
 from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowCmd_, LowState_
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from go2_deploy import mocap  # noqa: E402
 
 GO2_DIR = os.path.expanduser("~/unitree/unitree_mujoco/unitree_robots/go2")
 LYING = [0.0, 1.36, -2.65] * 4  # SDK order, joints folded, belly on the ground
@@ -41,8 +48,8 @@ SCENE = """<mujoco model="go2 deploy scene">
   </worldbody>
 </mujoco>"""
 
-BOX = """<body name="box" pos="{x} {y} {z}"><freejoint/>
-      <geom name="box" type="box" size="{hx} {hy} {hz}" mass="{m}" friction="{mu} 0.005 0.0001" rgba="0.80 0.69 0.52 1"/>
+BOX = """<body name="box" pos="{x} {y} {z}" euler="0 0 {yaw}"><freejoint/>
+      <geom name="box" type="box" size="{hx} {hy} {hz}" mass="{m}" friction="{mu} 0.005 0.0001" priority="2" condim="3" rgba="0.80 0.69 0.52 1"/>
     </body>
     <geom name="goal" type="box" size="{hx} {hy} 0.003" pos="{gx} {gy} 0.003" euler="0 0 {gyaw}"
       contype="0" conaffinity="0" rgba="0.2 0.75 0.5 0.6"/>"""
@@ -54,7 +61,7 @@ class Sim:
         if args.box:
             dx, dy, dz, m = args.box
             gx, gy, gyaw = args.goal
-            extra = BOX.format(x=args.box_xy[0], y=args.box_xy[1], z=dz / 2 + 0.002, hx=dx / 2, hy=dy / 2,
+            extra = BOX.format(x=args.box_xy[0], y=args.box_xy[1], yaw=args.box_yaw, z=dz / 2 + 0.002, hx=dx / 2, hy=dy / 2,
                                hz=dz / 2, m=m, mu=args.box_friction, gx=gx, gy=gy, gyaw=gyaw)
         path = os.path.join(GO2_DIR, "_deploy_scene.xml")
         with open(path, "w") as f:
@@ -69,7 +76,7 @@ class Sim:
                         self.m.geom_friction[g, 0] = args.foot_friction
         if args.foot_condim is not None:
             for g in range(self.m.ngeom):
-                if self.m.geom_priority[g] > 0:  # the four feet
+                if self.m.geom_priority[g] == 1:  # the four feet (the box has priority 2)
                     self.m.geom_condim[g] = args.foot_condim
         if args.joint_frictionloss is not None:
             self.m.dof_frictionloss[6:] = args.joint_frictionloss
@@ -131,11 +138,14 @@ def main():
     p.add_argument("--joint_frictionloss", type=float, default=None, help="default: Unitree model (0.2 N m)")
     p.add_argument("--box", type=float, nargs=4, default=None, metavar=("DX", "DY", "DZ", "MASS"))
     p.add_argument("--box_xy", type=float, nargs=2, default=(0.8, 0.0))
+    p.add_argument("--box_yaw", type=float, default=0.0)
     p.add_argument("--box_friction", type=float, default=0.5)
     p.add_argument("--goal", type=float, nargs=3, default=(2.5, 0.5, 0.0), metavar=("X", "Y", "YAW"))
     p.add_argument("--video", type=str, default=None)
     p.add_argument("--fps", type=int, default=25)
     p.add_argument("--log", type=str, default=None)
+    p.add_argument("--stop_on_damp", action="store_true", help="end when the controller switches to damping")
+    p.add_argument("--mocap_port", type=int, default=None, help="send robot/box poses at 50 Hz to localhost")
     args = p.parse_args()
 
     ChannelFactoryInitialize(1, "lo")
@@ -148,17 +158,26 @@ def main():
         cam.type, cam.distance, cam.azimuth, cam.elevation = mujoco.mjtCamera.mjCAMERA_FREE, 2.4, -135.0, -22.0
         cam.lookat[:] = sim.d.qpos[:3]
     log = []
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if args.mocap_port else None
     n_steps, render_every = int(args.duration / args.dt), max(1, round(1.0 / (args.fps * args.dt)))
     t0 = time.monotonic()
     late = 0
     print("[SIM] running", flush=True)
+    active = False
     for k in range(n_steps):
         sim.step()
+        if args.stop_on_damp and sim.cmd is not None:
+            stiff = bool(np.any(sim.cmd[0] > 0))
+            if active and not stiff:
+                break
+            active |= stiff
         if k % 4 == 0:
             d = sim.d
             box = d.xpos[sim.box_id].copy() if sim.box_id >= 0 else np.zeros(3)
             boxq = d.xquat[sim.box_id].copy() if sim.box_id >= 0 else np.zeros(4)
             log.append(np.concatenate([[time.time(), d.time], d.qpos[:7], d.qvel[:6], box, boxq]))
+            if udp is not None:
+                mocap.send(udp, ("127.0.0.1", args.mocap_port), d.time, d.qpos[:7], np.concatenate([box, boxq]))
         if renderer is not None and k % render_every == 0:
             target = sim.d.qpos[:3].copy()
             if sim.box_id >= 0:
