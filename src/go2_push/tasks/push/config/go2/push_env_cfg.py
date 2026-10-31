@@ -290,3 +290,34 @@ class Go2PushRobustFlatEnvCfg(Go2PushPreciseFlatEnvCfg):
         # fine orientation near the goal, with more time for it
         self.rewards.yaw_near_goal = RewTerm(func=mdp.box_yaw_near_goal, weight=1.0)
         self.episode_length_s = 50.0
+
+
+@configclass
+class Go2PushBlindFlatEnvCfg(Go2PushRobustFlatEnvCfg):
+    """Stage 3f-A (experiment): the front camera is blind while the box covers it.
+
+    Same observations as stage 3e; the box pose of a box covering the camera is carried with the
+    head (see :class:`perceived_box_pose`). Blind distance 0.12-0.30 m (camera to box footprint).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        for group in (self.observations.policy, self.observations.critic):
+            group.box.params = {"blind_dist_range": (0.12, 0.30), "sizes": BOX_SIZES}
+
+
+@configclass
+class Go2PushBlindHistFlatEnvCfg(Go2PushBlindFlatEnvCfg):
+    """Stage 3f-B (experiment): blind camera plus a camera-covered flag and 0.5 s of proprioceptive history.
+
+    The new policy inputs are appended after the stage-3e ones (27 + 56), so the 3e weights carry
+    over with zero weights on the new inputs (``scripts/expand_obs_checkpoint.py``).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        pol = self.observations.policy
+        pol.camera_occluded = ObsTerm(func=mdp.box_camera_occluded)
+        pol.lin_vel_hist = ObsTerm(func=mdp.base_lin_vel, noise=Unoise(n_min=-0.1, n_max=0.1), history_length=5)
+        pol.ang_vel_hist = ObsTerm(func=mdp.base_ang_vel, noise=Unoise(n_min=-0.1, n_max=0.1), history_length=5)
+        pol.command_hist = ObsTerm(func=mdp.last_action, history_length=5)

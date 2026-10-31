@@ -56,6 +56,13 @@ class perceived_box_pose(ManagerTermBase):
     the box is inside the horizontal field of view and range, the pose is measured with Gaussian
     noise and a random 0-1 step (0-100 ms) delay. Outside, the last measured pose is kept in the
     world frame (as odometry would propagate it) with a slow random-walk drift.
+
+    Blind contact (``blind_dist_range`` set): the camera is on the face of the head, so a box closer
+    than the blind distance (camera to box footprint) covers it and is not measured. A box that
+    covers the camera is assumed to travel with the head: its last measured pose is kept fixed in
+    the robot yaw frame until it is seen again (also if it then leaves the field of view). The blind distance is
+    fixed per env, spread over the range. The camera-covered state is stored in
+    ``env.box_camera_occluded`` for :func:`box_camera_occluded`.
     """
 
     def __init__(self, cfg, env: ManagerBasedEnv):
@@ -65,10 +72,18 @@ class perceived_box_pose(ManagerTermBase):
         self.prev_meas_w = torch.zeros(n, 3, device=dev)
         self.time_since_seen = torch.full((n,), cfg.params.get("max_unseen_time", 3.0), device=dev)
         self.initialized = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.attached = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.attached_rel = torch.zeros(n, 3, device=dev)  # x, y, dyaw in the robot yaw frame
+        lo, hi = cfg.params.get("blind_dist_range") or (0.0, 0.0)
+        # deterministic spread over the envs, identical for every instance of the term
+        frac = torch.remainder(torch.arange(n, device=dev, dtype=torch.float32) * 0.6180339887, 1.0)
+        self.blind_dist = lo + (hi - lo) * frac
+        env.box_camera_occluded = torch.zeros(n, device=dev)
 
     def reset(self, env_ids=None):
         ids = slice(None) if env_ids is None else env_ids
         self.initialized[ids] = False
+        self.attached[ids] = False
         self.time_since_seen[ids] = self.cfg.params.get("max_unseen_time", 3.0)
 
     def __call__(
@@ -81,6 +96,9 @@ class perceived_box_pose(ManagerTermBase):
         delay_prob: float = 0.5,
         drift_per_s: float = 0.02,
         max_unseen_time: float = 3.0,
+        blind_dist_range: tuple[float, float] | None = None,
+        camera_x: float = 0.33,
+        sizes: tuple | None = None,
         box_cfg: SceneEntityCfg = SceneEntityCfg("box"),
     ) -> torch.Tensor:
         box = env.scene[box_cfg.name]
@@ -89,6 +107,18 @@ class perceived_box_pose(ManagerTermBase):
         rel = math_utils.quat_apply_inverse(yaw_q, box.data.root_pos_w.torch - pos)
         dist = rel[:, :2].norm(dim=1)
         visible = (rel[:, 0] > 0.0) & (torch.atan2(rel[:, 1], rel[:, 0]).abs() < half_fov) & (dist < max_range)
+        blind = blind_dist_range is not None
+        if blind:
+            # distance from the camera (head face) to the box footprint, in the box frame
+            box_yaw_r = wrap(true_w[:, 2] - _yaw(yaw_q))
+            cx, cy = camera_x - rel[:, 0], -rel[:, 1]
+            c, s_ = torch.cos(box_yaw_r), torch.sin(box_yaw_r)
+            half = 0.5 * box_sizes(env, sizes)[:, :2]
+            p = torch.stack([c * cx + s_ * cy, -s_ * cx + c * cy], dim=1).abs() - half
+            cam_dist = p.clamp_min(0.0).norm(dim=1)
+            covered = (cam_dist < self.blind_dist) & (rel[:, 0] > camera_x)
+            env.box_camera_occluded = covered.float()
+            visible &= ~covered
         # noisy measurement; with some probability the previous one (one step of latency)
         meas = true_w.clone()
         meas[:, :2] += pos_noise * torch.randn_like(meas[:, :2])
@@ -102,8 +132,22 @@ class perceived_box_pose(ManagerTermBase):
         self.initialized[:] = True
         self.last_seen_w = torch.where(visible.unsqueeze(1), reported, self.last_seen_w)
         dt = env.step_dt
+        robot_yaw = _yaw(yaw_q)
+        if blind:
+            # a box lost right in front of the camera travels with the head
+            cr, sr = torch.cos(robot_yaw), torch.sin(robot_yaw)
+            d = self.last_seen_w[:, :2] - pos[:, :2]
+            rel_seen = torch.stack([cr * d[:, 0] + sr * d[:, 1], -sr * d[:, 0] + cr * d[:, 1],
+                                    wrap(self.last_seen_w[:, 2] - robot_yaw)], dim=1)
+            attach = covered & ~self.attached
+            self.attached_rel = torch.where(attach.unsqueeze(1), rel_seen, self.attached_rel)
+            self.attached = (self.attached | attach) & ~visible
+            ar = self.attached_rel
+            carried = torch.stack([pos[:, 0] + cr * ar[:, 0] - sr * ar[:, 1], pos[:, 1] + sr * ar[:, 0] + cr * ar[:, 1],
+                                   wrap(robot_yaw + ar[:, 2])], dim=1)
+            self.last_seen_w = torch.where(self.attached.unsqueeze(1), carried, self.last_seen_w)
         drift = drift_per_s * math.sqrt(dt) * torch.randn_like(self.last_seen_w[:, :2])
-        self.last_seen_w[:, :2] += drift * (~visible).unsqueeze(1)
+        self.last_seen_w[:, :2] += drift * (~visible & ~self.attached).unsqueeze(1)
         self.time_since_seen = torch.where(visible, torch.zeros_like(dist), (self.time_since_seen + dt).clamp(max=max_unseen_time))
         # express in the robot yaw frame
         p = torch.cat([self.last_seen_w[:, :2], torch.zeros_like(dist).unsqueeze(1)], dim=1)
@@ -113,6 +157,11 @@ class perceived_box_pose(ManagerTermBase):
             [rel_m[:, 0], rel_m[:, 1], torch.cos(dyaw), torch.sin(dyaw), visible.float(), self.time_since_seen / max_unseen_time],
             dim=1,
         )
+
+
+def box_camera_occluded(env: ManagerBasedEnv) -> torch.Tensor:
+    """1 while a box covers the camera (set by :class:`perceived_box_pose` with blind contact)."""
+    return env.box_camera_occluded.unsqueeze(1)
 
 
 def goal_pose_in_robot_frame(env: ManagerBasedEnv, command_name: str = "box_goal") -> torch.Tensor:

@@ -51,3 +51,13 @@ class Go2PushRobustFlatPPORunnerCfg(Go2PushFlatPPORunnerCfg):
         super().__post_init__()
         self.experiment_name = "go2_push_robust_flat"
         self.max_iterations = 2000
+
+
+@configclass
+class Go2PushBlindFlatPPORunnerCfg(Go2PushFlatPPORunnerCfg):
+    """Stage 3f (experiment, blind camera in contact): continued from the stage-3e policy."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "go2_push_blind_flat"
+        self.max_iterations = 1500

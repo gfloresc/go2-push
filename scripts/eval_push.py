@@ -94,6 +94,9 @@ def main():
         cmd_sq = torch.zeros(5, device=dev)
         cmd_n = 0
         part_steps = None  # steps with each trunk/leg body touching the box
+        covered_steps = torch.zeros(n, device=dev)  # blind camera: steps with the box covering the camera
+        resights = torch.zeros(n, device=dev)  # ... and covered -> uncovered transitions (looks again)
+        prev_cov = torch.zeros(n, device=dev)
         obs = env.get_observations()
         with torch.inference_mode():
             for step in range(int(base.max_episode_length)):
@@ -109,6 +112,10 @@ def main():
                     cmd_sum += c.sum(0)
                     cmd_sq += (c * c).sum(0)
                     cmd_n += int(pushing.sum())
+                cov = getattr(base, "box_camera_occluded", torch.zeros(n, device=dev))
+                covered_steps += cov * ~done
+                resights += ((prev_cov > 0) & (cov == 0) & ~done & ~dones.bool()).float()
+                prev_cov = cov.clone()
                 res["body"] = torch.where(done, res["body"], torch.maximum(res["body"], body.float()))
                 ended = ~done & dones.bool()
                 for k, name in (("success", "success"), ("tipped", "box_tipped")):
@@ -133,6 +140,8 @@ def main():
 
         s = res["success"] > 0
         out = args_cli.out or os.path.join(os.path.dirname(os.path.abspath(args_cli.checkpoint)), "eval_push.json")
+        res["covered_frac"] = covered_steps / (res["time"] / base.step_dt).clamp_min(1.0)
+        res["resights"] = resights
         rows = [{"size": sizes[i].tolist(), "mass": float(mass[i]), "start_dist": float(start_dist[i]),
                  **{k: float(v[i]) for k, v in res.items()}} for i in range(n)]
         with open(out, "w") as f:
@@ -144,11 +153,14 @@ def main():
             return (f"[EVAL] {label:18s} n={int(sel.sum()):4d} | success {100 * s[sel].float().mean():5.1f}% | "
                     f"time {res['time'][ss].mean():4.1f} s | box speed {speed:.2f} m/s | "
                     f"falls {100 * res['fell'][sel].mean():.1f}% | tipped {100 * res['tipped'][sel].mean():.1f}% | "
-                    f"body contact {100 * res['body'][sel].mean():.1f}%")
+                    f"body contact {100 * res['body'][sel].mean():.1f}% | camera covered {100 * res['covered_frac'][sel].mean():.0f}% "
+                    f"| looks again {res['resights'][sel].mean():.1f}")
 
         print(line(torch.ones_like(s), "all"))
         for hz in sorted(set(sizes[:, 2].tolist())):
             print(line((sizes[:, 2] - hz).abs() < 1e-4, f"box height {hz:.2f}"))
+        for wy in sorted(set(sizes[:, 1].tolist())):
+            print(line((sizes[:, 1] - wy).abs() < 1e-4, f"box width {wy:.2f}"))
         for lo, hi in ((0.3, 1.0), (1.0, 2.0), (2.0, 3.01)):
             print(line((mass >= lo) & (mass < hi), f"mass {lo:.1f}-{hi:.1f} kg"))
         far = start_dist > 2.0

@@ -22,6 +22,7 @@ from .pushing import (  # noqa: F401
     BOX_PUSH_PARTS,
     box_at_goal,
     box_body_contact,
+    box_camera_occluded,
     box_centered_on_head,
     box_push_force,
     box_progress,
