@@ -321,3 +321,20 @@ class Go2PushBlindHistFlatEnvCfg(Go2PushBlindFlatEnvCfg):
         pol.lin_vel_hist = ObsTerm(func=mdp.base_lin_vel, noise=Unoise(n_min=-0.1, n_max=0.1), history_length=5)
         pol.ang_vel_hist = ObsTerm(func=mdp.base_ang_vel, noise=Unoise(n_min=-0.1, n_max=0.1), history_length=5)
         pol.command_hist = ObsTerm(func=mdp.last_action, history_length=5)
+
+
+@configclass
+class Go2PushBlindTopFlatEnvCfg(Go2PushBlindHistFlatEnvCfg):
+    """Stage 3g (experiment): 3f-B plus a tag on the box top and a tilt cost while pushing blind.
+
+    A close box whose top is at least 4 cm below the camera (camera at x 0.33, z 0.02 in the base
+    frame, to be checked on the robot) is measured from its top tag with 1.5x the noise. In the push
+    posture the camera is ~0.16 m high: 10 cm boxes stay visible, taller ones only if the robot
+    stands taller. Continued from 3f-B (same observations).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        for group in (self.observations.policy, self.observations.critic):
+            group.box.params["top_view_margin"] = 0.04
+        self.rewards.box_tilt_blind = RewTerm(func=mdp.box_tilt_cost_blind, weight=-50.0)

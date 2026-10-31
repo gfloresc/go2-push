@@ -28,6 +28,7 @@ from .pushing import (  # noqa: F401
     box_progress,
     box_state_privileged,
     box_tilt_cost,
+    box_tilt_cost_blind,
     box_tipped,
     box_yaw_error,
     box_yaw_near_goal,

@@ -63,6 +63,10 @@ class perceived_box_pose(ManagerTermBase):
     the robot yaw frame until it is seen again (also if it then leaves the field of view). The blind distance is
     fixed per env, spread over the range. The camera-covered state is stored in
     ``env.box_camera_occluded`` for :func:`box_camera_occluded`.
+
+    Top view (``top_view_margin`` set): a close box whose top face is at least that far below the
+    camera (camera at ``(camera_x, 0, camera_z)`` in the base frame) does not cover it, and is
+    measured from a tag on its top with ``top_noise_scale`` times the noise.
     """
 
     def __init__(self, cfg, env: ManagerBasedEnv):
@@ -98,6 +102,9 @@ class perceived_box_pose(ManagerTermBase):
         max_unseen_time: float = 3.0,
         blind_dist_range: tuple[float, float] | None = None,
         camera_x: float = 0.33,
+        camera_z: float = 0.02,
+        top_view_margin: float | None = None,
+        top_noise_scale: float = 1.5,
         sizes: tuple | None = None,
         box_cfg: SceneEntityCfg = SceneEntityCfg("box"),
     ) -> torch.Tensor:
@@ -117,12 +124,23 @@ class perceived_box_pose(ManagerTermBase):
             p = torch.stack([c * cx + s_ * cy, -s_ * cx + c * cy], dim=1).abs() - half
             cam_dist = p.clamp_min(0.0).norm(dim=1)
             covered = (cam_dist < self.blind_dist) & (rel[:, 0] > camera_x)
+            if top_view_margin is not None:
+                robot = env.scene["robot"]
+                cam_b = torch.tensor([[camera_x, 0.0, camera_z]], device=env.device).expand(env.num_envs, 3)
+                cam_z = (robot.data.root_pos_w.torch + math_utils.quat_apply(robot.data.root_quat_w.torch, cam_b))[:, 2]
+                box_top = box.data.root_pos_w.torch[:, 2] + 0.5 * box_sizes(env, sizes)[:, 2]
+                top_view = covered & (cam_z - box_top > top_view_margin)
+                covered &= ~top_view
             env.box_camera_occluded = covered.float()
             visible &= ~covered
         # noisy measurement; with some probability the previous one (one step of latency)
         meas = true_w.clone()
         meas[:, :2] += pos_noise * torch.randn_like(meas[:, :2])
         meas[:, 2] += yaw_noise * torch.randn_like(meas[:, 2])
+        if blind and top_view_margin is not None:
+            extra = (top_noise_scale - 1.0) * top_view.float()
+            meas[:, :2] += extra.unsqueeze(1) * pos_noise * torch.randn_like(meas[:, :2])
+            meas[:, 2] += extra * yaw_noise * torch.randn_like(meas[:, 2])
         late = (torch.rand_like(dist) < delay_prob) & self.initialized
         reported = torch.where(late.unsqueeze(1), self.prev_meas_w, meas)
         self.prev_meas_w = meas
@@ -338,6 +356,11 @@ def box_tilt_cost(env, free_deg: float = 5.0, box_cfg=SceneEntityCfg("box")) -> 
     up = math_utils.quat_apply(box.data.root_quat_w.torch, torch.tensor([[0.0, 0.0, 1.0]], device=env.device).expand(env.num_envs, 3))
     tilt = torch.acos(up[:, 2].clamp(-1.0, 1.0))
     return torch.square((tilt - math.radians(free_deg)).clamp(min=0.0))
+
+
+def box_tilt_cost_blind(env, free_deg: float = 5.0, box_cfg=SceneEntityCfg("box")) -> torch.Tensor:
+    """:func:`box_tilt_cost` only while the box covers the camera (pushing blind)."""
+    return box_tilt_cost(env, free_deg, box_cfg) * env.box_camera_occluded
 
 
 def box_yaw_near_goal(env, near: float = 0.2, std: float = 0.15, command_name: str = "box_goal") -> torch.Tensor:
