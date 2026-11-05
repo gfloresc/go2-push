@@ -29,7 +29,15 @@ distancia medida a ojo desde el LiDAR de la barbilla a la cara de la caja (±2-3
    las bajas desaparecen por debajo del campo de visión desde ~30 cm.
 2. El modelo de visibilidad de la simulación (3f/3g) solo limita el FOV horizontal: falta el límite
    vertical, y el caso de caja baja está al revés (la 3g supone que se ve la tapa).
-3. RealSense inclinada al máximo hacia abajo (estimado ~30 grados, por medir): no ve la cabeza del robot
+3. RealSense inclinada al máximo hacia abajo (~43 grados, ver abajo): no ve la cabeza del robot
    y ve la caja durante el contacto, incluso la baja (orilla lejana). Complementa a la frontal, que ve lejos.
-4. Falta: medir en la postura de empuje (h 0.20 m, nariz +11 grados), medir el ángulo de la RealSense y
-   su posición, y revisar que inclinada no choque con cajas altas.
+4. Falta: medir en la postura de empuje (h 0.20 m, nariz +11 grados) y revisar que la RealSense inclinada
+   no choque con cajas altas.
+
+## Geometría medida (robot parado en modo de fábrica, 2026-11-05)
+- RealSense: centro a 0.39 m del piso, cara 2 cm adelante del borde de la cabeza (LiDAR de la barbilla),
+  inclinada ~45 grados hacia abajo según la app de nivel (su tope). Con la foto de la caja baja a 30 cm
+  (640x480, focal ~615 px, FOV vertical ~42 grados) tres orillas dan 40.6-41.0 grados; con el ruido de
+  ±2-3 cm en la distancia se toma 43 ± 3 grados.
+- Con eso ve el piso de 0.19 m a 0.98 m adelante de la cámara.
+- Cámara frontal: centro de la lente a 0.37 m del piso.

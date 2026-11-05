@@ -28,6 +28,8 @@ from go2_deploy import mocap  # noqa: E402
 
 GO2_DIR = os.path.expanduser("~/unitree/unitree_mujoco/unitree_robots/go2")
 LYING = [0.0, 1.36, -2.65] * 4  # SDK order, joints folded, belly on the ground
+# real robot after releasing sport mode (passive damping lets the legs splay), 2026-11-05
+SPLAYED = [-0.59, 0.81, -2.41, 0.78, 0.38, -2.06, -0.73, 0.94, -2.49, 0.68, 0.98, -2.52]
 
 SCENE = """<mujoco model="go2 deploy scene">
   <include file="go2.xml"/>
@@ -84,7 +86,9 @@ class Sim:
         self.d.qpos[:3], self.d.qpos[3:7] = [0, 0, 0.12], [1, 0, 0, 0]
         self.jq = [self.m.jnt_qposadr[self.m.actuator_trnid[i, 0]] for i in range(12)]
         self.jv = [self.m.jnt_dofadr[self.m.actuator_trnid[i, 0]] for i in range(12)]
-        self.d.qpos[self.jq] = LYING
+        self.d.qpos[self.jq] = SPLAYED if args.splayed else LYING
+        self.temp0 = args.motor_temp
+        self.temp = np.full(12, float(args.motor_temp))
         mujoco.mj_forward(self.m, self.d)
         self.box_id = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, "box") if args.box else -1
 
@@ -117,11 +121,17 @@ class Sim:
             kp, kd, q_des, dq_des, tau = cmd
             self.d.ctrl[:] = tau + kp * (q_des - q) + kd * (dq_des - dq)  # clipped to ctrlrange by MuJoCo
         mujoco.mj_step(self.m, self.d)
+        # crude motor heating: dT/dt = k tau^2 - (T - T0) / tc, fitted to the real robot (2026-11-05: ~9 N m held
+        # for ~400 s took the front hips from ~35 to ~80 C)
+        tau_m = self.d.actuator_force[:12]
+        self.temp += self.m.opt.timestep * (0.0019 * tau_m**2 - (self.temp - self.temp0) / 600.0)
         s = self.state
         for i in range(12):
             s.motor_state[i].q = float(self.d.qpos[self.jq[i]])
             s.motor_state[i].dq = float(self.d.qvel[self.jv[i]])
             s.motor_state[i].tau_est = float(self.d.actuator_force[i])
+            s.motor_state[i].temperature = int(self.temp[i])
+        s.power_v = 31.0
         s.imu_state.quaternion = [float(v) for v in self.d.sensor("imu_quat").data]
         s.imu_state.gyroscope = [float(v) for v in self.d.sensor("imu_gyro").data]
         s.imu_state.accelerometer = [float(v) for v in self.d.sensor("imu_acc").data]
@@ -141,6 +151,8 @@ def main():
     p.add_argument("--box_yaw", type=float, default=0.0)
     p.add_argument("--box_friction", type=float, default=0.5)
     p.add_argument("--goal", type=float, nargs=3, default=(2.5, 0.5, 0.0), metavar=("X", "Y", "YAW"))
+    p.add_argument("--splayed", action="store_true", help="start lying with the legs splayed (real robot after release)")
+    p.add_argument("--motor_temp", type=float, default=35.0, help="initial motor temperature [C]")
     p.add_argument("--video", type=str, default=None)
     p.add_argument("--fps", type=int, default=25)
     p.add_argument("--log", type=str, default=None)
