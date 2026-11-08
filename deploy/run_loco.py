@@ -8,8 +8,8 @@ Robot (PC on Ethernet 192.168.123.x, robot hanging first)::
 
     python run_loco.py --iface enp3s0 --remote
 
-With ``--remote`` the Unitree wireless remote drives it: START stands up, A starts the policy, B
-damps (latched), left stick = vx/vy, right stick x = wz, up/down arrows = height, X/Y = pitch.
+With ``--remote`` the Unitree wireless remote drives it: START stands up, A starts the policy, SELECT lies
+down gently, B damps (latched, emergency: the robot drops), left stick = vx/vy, right stick x = wz, up/down arrows = height, X/Y = pitch.
 ``--script`` runs a fixed command sequence instead (for sim2sim tests).
 """
 
@@ -28,6 +28,8 @@ from go2_deploy import config as C
 from go2_deploy.controller import DAMP, PASSIVE, POLICY, STAND, Go2Controller
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STAND_DOWN_S = 4.0
+STICK_RATE = np.array([1.0, 1.0, 2.0])  # largest change of the stick command (vx, vy, wz) per second
 
 # (duration [s], vx, vy, wz, h, pitch [deg]) after standing up
 SCRIPTS = {
@@ -68,6 +70,7 @@ def release_sport_mode():
     while result["name"]:
         print(f"[RUN] releasing sport mode '{result['name']}' (the robot lies down)")
         sc.StandDown()
+        time.sleep(STAND_DOWN_S)  # let the factory controller finish lying down: releasing earlier drops the robot
         msc.ReleaseMode()
         time.sleep(1.0)
         _, result = msc.CheckMode()
@@ -107,6 +110,7 @@ def main():
 
     t_next, t_policy = time.monotonic(), None
     h, pitch, prev = C.NOMINAL_HEIGHT, 0.0, {}
+    stick_cmd = np.zeros(3)
     try:
         while True:
             if plan is not None:
@@ -127,6 +131,8 @@ def main():
                 prev = b
                 if b["B"]:
                     ctrl.set_mode(DAMP, "(B on the remote)")
+                elif edge["select"]:
+                    ctrl.lie_down()
                 elif edge["start"] and ctrl.mode == PASSIVE:
                     ctrl.set_mode(STAND)
                 elif edge["A"] and ctrl.mode == STAND and ctrl.stand_done():
@@ -135,17 +141,18 @@ def main():
                 pitch += np.radians(5) * (edge["X"] - edge["Y"])
                 h, pitch = float(np.clip(h, *C.HEIGHT_RANGE)), float(np.clip(pitch, -0.6, 0.6))
                 dz = lambda v: 0.0 if abs(v) < 0.1 else v  # noqa: E731
-                ctrl.set_command([0.8 * dz(ly), -0.4 * dz(lx), -1.0 * dz(rx), h, pitch])
+                target = np.array([0.8 * dz(ly), -0.4 * dz(lx), -1.0 * dz(rx)])
+                stick_cmd += np.clip(target - stick_cmd, -STICK_RATE * C.POLICY_DT, STICK_RATE * C.POLICY_DT)
+                ctrl.set_command([*stick_cmd, h, pitch])
+                if ctrl.mode == DAMP:  # lying down finished, or an emergency: save the log and leave
+                    break
             ctrl.step()
             t_next += C.POLICY_DT
             time.sleep(max(0.0, t_next - time.monotonic()))
     except KeyboardInterrupt:
         pass
     finally:
-        ctrl.set_mode(DAMP, "(exit)")
-        for _ in range(25):
-            ctrl.step()
-            time.sleep(C.POLICY_DT)
+        ctrl.finish()
         if args.log:
             ctrl.save_log(args.log)
             print(f"[RUN] log {args.log}")

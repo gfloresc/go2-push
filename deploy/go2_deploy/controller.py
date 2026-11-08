@@ -1,7 +1,7 @@
 """Low-level Go2 controller over unitree_sdk2 (DDS). The same code drives unitree_mujoco and the robot.
 
 States: PASSIVE (damping) -> STAND (fold the legs under the body, then ramp to the default pose)
--> POLICY -> DAMP (emergency, latched). Folding first matters: on the real robot, standing up straight
+-> POLICY -> LIE (ramp back to the folded pose, then damping) or DAMP (emergency, latched). Folding first matters: on the real robot, standing up straight
 from the splayed passive pose left the feet stuck wide (hips at +-0.35 rad) and the hips fighting each
 other through the floor until the motors overheated (2026-11-05).
 Safety: DAMP when the trunk tilts more than ``max_tilt_deg``, when LowState stops arriving, when the
@@ -26,19 +26,21 @@ from unitree_sdk2py.utils.crc import CRC
 from . import config as C
 from .locomotion import LocomotionPolicy, clip_command, projected_gravity
 
-PASSIVE, STAND, POLICY, DAMP = "PASSIVE", "STAND", "POLICY", "DAMP"
+PASSIVE, STAND, POLICY, LIE, DAMP = "PASSIVE", "STAND", "POLICY", "LIE", "DAMP"
 POS_STOP, VEL_STOP = 2.146e9, 16000.0  # "no position/velocity target" in LowCmd
 Q_FOLDED = np.array([C.Q_DEFAULT[C.POLICY_TO_SDK][i] if i % 3 == 0 else (1.36, -2.65)[i % 3 - 1] for i in range(12)])
 
 
 class Go2Controller:
-    def __init__(self, policy_path, fold_time=1.5, stand_time=2.5, stand_kp=40.0, stand_kd=1.0, damp_kd=3.0,
+    def __init__(self, policy_path, fold_time=1.5, stand_time=2.5, lie_time=3.0, stand_kp=40.0, stand_kd=1.0, damp_kd=3.0,
                  max_tilt_deg=50.0, state_timeout=0.1, max_joint_dev=1.0, stuck_time=1.5, max_temp=70,
                  warn_temp=60, max_track_err=0.45):
         self.policy = LocomotionPolicy(policy_path)
+        self.lie_time, self.lie_rise_time, self.lie_hold_time = lie_time, 1.5, 1.0
         self.fold_time, self.stand_time, self.stand_kp, self.stand_kd = fold_time, stand_time, stand_kp, stand_kd
         self.damp_kd, self.max_temp, self.warn_temp, self.max_track_err = damp_kd, max_temp, warn_temp, max_track_err
         self.track_err, self.temp_print_t = 0.0, 0.0
+        self.last_q_des, self.last_kp = None, 0.0
         self.max_tilt, self.state_timeout = math.radians(max_tilt_deg), state_timeout
         self.max_joint_dev, self.stuck_time, self.dev_since = max_joint_dev, stuck_time, None
         self.crc = CRC()
@@ -77,8 +79,11 @@ class Go2Controller:
             return  # emergency is latched
         if mode != self.mode:
             print(f"[CTRL] {self.mode} -> {mode} {reason}", flush=True)
-        if mode == STAND:
+        if mode in (STAND, LIE):
             self.q_stand0 = self._read()[2].copy()
+        if mode == LIE and self.last_q_des is not None:
+            # start from the joint torques that are holding the robot up: from the measured pose they would drop to zero
+            self.q_stand0 += self.last_kp / self.stand_kp * (self.last_q_des - self.q_stand0)
         if mode == POLICY:
             # hips only: the calves sag ~0.2 rad under the body weight with the stand gains, which is normal
             dev = np.abs(self._read()[2] - C.Q_DEFAULT[C.POLICY_TO_SDK])[0::3]
@@ -107,7 +112,7 @@ class Go2Controller:
             print(f"[CTRL] {self.mode} | hottest motor {C.SDK_JOINTS[hot]} {temp[hot]} C | battery {s.power_v:.1f} V{warn}",
                   flush=True)
             self.temp_print_t = now
-        if self.mode in (STAND, POLICY) and temp[hot] > self.max_temp:
+        if self.mode in (STAND, POLICY, LIE) and temp[hot] > self.max_temp:
             self.set_mode(DAMP, f"({C.SDK_JOINTS[hot]} at {temp[hot]} C)")
         return temp
 
@@ -116,7 +121,7 @@ class Go2Controller:
         s, age, q, dq, gyro, quat = self._read()
         g = projected_gravity(quat)
         tilt = math.acos(min(max(-g[2], -1.0), 1.0))
-        if self.mode in (STAND, POLICY):
+        if self.mode in (STAND, POLICY, LIE):
             if age > self.state_timeout:
                 self.set_mode(DAMP, f"(LowState is {1000 * age:.0f} ms old)")
             elif self.mode == POLICY and tilt > self.max_tilt:
@@ -133,8 +138,22 @@ class Go2Controller:
             self.dev_since = None
 
         q_des, kp, kd, obs, act = None, 0.0, self.damp_kd, None, None
-        if self.mode == STAND:
-            ramp = lambda x: 0.5 - 0.5 * math.cos(math.pi * min(max(x, 0.0), 1.0))  # noqa: E731
+        ramp = lambda x: 0.5 - 0.5 * math.cos(math.pi * min(max(x, 0.0), 1.0))  # noqa: E731
+        if self.mode == LIE:
+            el = time.monotonic() - self.mode_t0
+            # first back to the normal standing pose: from the policy posture the weight is too far forward and it dives
+            q_stand = C.Q_DEFAULT[C.POLICY_TO_SDK]
+            if el < self.lie_rise_time:
+                a = ramp(el / self.lie_rise_time)
+                q_des = (1 - a) * self.q_stand0 + a * q_stand
+            else:
+                a = ramp((el - self.lie_rise_time - self.lie_hold_time) / self.lie_time)
+                q_des = (1 - a) * q_stand + a * Q_FOLDED
+            kp, kd = self.stand_kp, self.stand_kd
+            if el > self.lie_rise_time + self.lie_hold_time + self.lie_time + 0.5:
+                self.set_mode(DAMP, "(lying down)")
+                q_des, kp, kd = None, 0.0, self.damp_kd
+        elif self.mode == STAND:
             el = time.monotonic() - self.mode_t0
             if el < self.fold_time:  # fold the legs under the body while it still lies on the ground
                 a = ramp(el / self.fold_time)
@@ -158,6 +177,7 @@ class Go2Controller:
                     q_des = None
         if self.mode in (PASSIVE, DAMP):
             q_des, kp, kd = None, 0.0, self.damp_kd
+        self.last_q_des, self.last_kp = q_des, kp
 
         for i in range(12):
             m = self.cmd.motor_cmd[i]
@@ -167,13 +187,29 @@ class Go2Controller:
         self.pub.Write(self.cmd)
         self.log.append(dict(t=time.time(), mode=self.mode, command=self.command.copy(), q=q, dq=dq,
                              gyro=gyro, quat=quat, q_des=None if q_des is None else np.array(q_des),
-                             obs=obs, action=act, state_age=age, temp=temp))
+                             obs=obs, action=act, state_age=age, temp=temp, foot=list(s.foot_force)))
+
+    def lie_down(self):
+        """Start lying down gently; does nothing unless the robot is standing."""
+        if self.mode in (STAND, POLICY):
+            self.set_mode(LIE)
+
+    def finish(self):
+        """End of a run: lie down gently if standing, then damp. Blocks until done."""
+        self.lie_down()
+        while self.mode == LIE:
+            self.step()
+            time.sleep(C.POLICY_DT)
+        self.set_mode(DAMP, "(exit)")
+        for _ in range(25):
+            self.step()
+            time.sleep(C.POLICY_DT)
 
     def stand_done(self):
         return self.mode == STAND and time.monotonic() - self.mode_t0 > self.fold_time + self.stand_time + 0.5
 
     def save_log(self, path):
-        keys = ["t", "command", "q", "dq", "gyro", "quat", "state_age", "temp"]
+        keys = ["t", "command", "q", "dq", "gyro", "quat", "state_age", "temp", "foot"]
         out = {k: np.array([r[k] for r in self.log]) for k in keys}
         out["mode"] = np.array([r["mode"] for r in self.log])
         out["q_des"] = np.array([r["q_des"] if r["q_des"] is not None else np.full(12, np.nan) for r in self.log])

@@ -100,6 +100,8 @@ def main():
                 prev = b
                 if b["B"]:
                     ctrl.set_mode(DAMP, "(B on the remote)")
+                elif edge["select"]:
+                    ctrl.lie_down()
                 elif edge["start"] and ctrl.mode == PASSIVE:
                     ctrl.set_mode(STAND)
                 elif edge["A"] and ctrl.mode == STAND and ctrl.stand_done():
@@ -191,10 +193,7 @@ def main():
         pass
     finally:
         print(f"[RESULT] {result}", flush=True)
-        ctrl.set_mode(DAMP, "(exit)")
-        for _ in range(25):
-            ctrl.step()
-            time.sleep(C.POLICY_DT)
+        ctrl.finish()
         if args.log:
             ctrl.save_log(args.log)
             np.savez_compressed(args.log.replace(".npz", "") + ".push.npz", result=result,
