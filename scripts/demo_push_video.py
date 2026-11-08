@@ -3,7 +3,7 @@
 
 """Demo video: one pushing episode per selected box, back to back, with captions.
 
-Env i gets BOX_SIZES[i % 27], so ``--boxes`` picks env indices (box sizes). Each round resets
+Env i gets the i-th size of the task's box list, so ``--boxes`` picks env indices (box sizes). Each round resets
 all envs, follows the chosen env until its episode ends and holds the last frame.
 
 .. code-block:: bash
@@ -20,7 +20,7 @@ from isaaclab.app import add_launcher_args, launch_simulation
 parser = argparse.ArgumentParser(description="Record a multi-box pushing demo.")
 parser.add_argument("--task", type=str, default="Go2Push-PushRobust-Flat-v0")
 parser.add_argument("--checkpoint", type=str, required=True)
-parser.add_argument("--boxes", type=str, default="0,13,15,2,19,26", help="Env indices = BOX_SIZES indices.")
+parser.add_argument("--boxes", type=str, default="0,13,15,2,19,26", help="Env indices = indices in the task's box size list.")
 parser.add_argument("--yaw_threshold_deg", type=float, default=8.0)
 parser.add_argument("--pos_threshold", type=float, default=0.10)
 parser.add_argument("--video", type=str, required=True)
@@ -39,7 +39,6 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 
 import go2_push.tasks  # noqa: F401
-from go2_push.tasks.push.config.go2.push_env_cfg import BOX_SIZES
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import resolve_task_config
 
@@ -88,7 +87,7 @@ def title_card(shape, lines):
 def main():
     env_cfg, agent_cfg = resolve_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
     boxes = [int(b) for b in args_cli.boxes.split(",")]
-    env_cfg.scene.num_envs = len(BOX_SIZES)
+    env_cfg.scene.num_envs = max(27, max(boxes) + 1)
     env_cfg.scene.env_spacing = 20.0  # keep neighbours out of the shot
     env_cfg.curriculum = None
     ev = env_cfg.events.reset_box_and_goal.params
@@ -118,7 +117,7 @@ def main():
         with torch.inference_mode():
             for r, k in enumerate(boxes):
                 obs, _ = env.reset()
-                sx, sy, sz = BOX_SIZES[k]
+                sx, sy, sz = base.command_manager.get_term("box_goal").box_size[k].tolist()
                 top = f"Caja {r + 1}/{len(boxes)}:  {100 * sx:.0f} × {100 * sy:.0f} × {100 * sz:.0f} cm,  {mass[k]:.1f} kg"
 
                 def target():

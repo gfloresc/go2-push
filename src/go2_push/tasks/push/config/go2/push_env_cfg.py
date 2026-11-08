@@ -10,6 +10,7 @@ the sim-to-real locomotion environment.
 
 import math
 import os
+import random
 
 import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObjectCfg
@@ -39,6 +40,15 @@ LOCOMOTION_POLICY = os.path.join(PROJECT_ROOT, os.environ.get("GO2_LOCO_POLICY",
 
 # Box family (depth x, width y, height z) [m]; env i gets BOX_SIZES[i % len]
 BOX_SIZES = [(dx, dy, dz) for dx in (0.15, 0.25, 0.35) for dy in (0.15, 0.25, 0.40) for dz in (0.10, 0.20, 0.30)]
+# Stage 3h: the boxes at hand (52x31x21 pushed on its 31 cm face, 23x23x9) plus 94 random sizes, fixed seed
+REAL_BOX_SIZES = [(0.52, 0.31, 0.21), (0.23, 0.23, 0.09)]
+_rng = random.Random(0)
+BOX_SIZES_WIDE = REAL_BOX_SIZES + [
+    (round(_rng.uniform(0.15, 0.60), 3), round(_rng.uniform(0.15, 0.60), 3), round(_rng.uniform(0.08, 0.35), 3)) for _ in range(94)
+]
+# RealSense on the Mid-360 cage (measured 2026-11-08): lens 12.7 cm behind the nose, 0.51 m above the floor
+# with the trunk at ~0.33 m (factory stand), tilted 32 deg down from the trunk
+REALSENSE_X, REALSENSE_Z = HEAD_FRONT_X - 0.127, 0.18
 
 
 @configclass
@@ -338,3 +348,36 @@ class Go2PushBlindTopFlatEnvCfg(Go2PushBlindHistFlatEnvCfg):
         for group in (self.observations.policy, self.observations.critic):
             group.box.params["top_view_margin"] = 0.04
         self.rewards.box_tilt_blind = RewTerm(func=mdp.box_tilt_cost_blind, weight=-50.0)
+
+
+@configclass
+class Go2PushWideFlatEnvCfg(Go2PushBlindTopFlatEnvCfg):
+    """Stage 3h: many box sizes and heavier boxes, camera at the real RealSense pose.
+
+    96 sizes (depth and width 0.15-0.60 m, height 0.08-0.35 m, including the boxes at hand) instead of 27,
+    mass 0.3-5 kg (the locomotion policy was trained to resist up to 20 N on the head, ~5 kg on cardboard).
+    The top-view camera of 3g is moved to the RealSense on the cage, so a close box stays visible unless its
+    top is within 4 cm of the camera height. Boxes start farther (0.9-1.7 m) so the largest ones do not
+    overlap the robot. Continued from 3g (same observations).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        sizes = BOX_SIZES_WIDE
+        self.scene.box.spawn.assets_cfg = [
+            sim_utils.CuboidCfg(
+                size=sz,
+                rigid_props=sim_utils.RigidBodyPropertiesCfg(),
+                mass_props=sim_utils.MassPropertiesCfg(mass=1.0),
+                collision_props=sim_utils.CollisionPropertiesCfg(),
+                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.66, 0.5, 0.32)),
+            )
+            for sz in sizes
+        ]
+        for group in (self.observations.policy, self.observations.critic):
+            group.box_size.params["sizes"] = sizes
+            group.box.params.update(sizes=sizes, camera_x=REALSENSE_X, camera_z=REALSENSE_Z)
+        self.commands.box_goal.sizes = sizes
+        ev = self.events.reset_box_and_goal.params
+        ev["sizes"], ev["box_distance"] = sizes, (0.9, 1.7)
+        self.events.box_mass.params["mass_distribution_params"] = (0.3, 5.0)

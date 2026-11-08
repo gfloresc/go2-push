@@ -40,6 +40,7 @@ import torch
 import isaaclab.utils.math as math_utils
 
 import go2_push.tasks  # noqa: F401
+from go2_push.tasks.push.config.go2.push_env_cfg import REAL_BOX_SIZES
 from go2_push.tasks.push.mdp import BOX_BODY_PARTS, box_body_contact, box_goal_distance, box_push_force, box_yaw_error
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import resolve_task_config
@@ -157,12 +158,23 @@ def main():
                     f"| looks again {res['resights'][sel].mean():.1f}")
 
         print(line(torch.ones_like(s), "all"))
-        for hz in sorted(set(sizes[:, 2].tolist())):
-            print(line((sizes[:, 2] - hz).abs() < 1e-4, f"box height {hz:.2f}"))
-        for wy in sorted(set(sizes[:, 1].tolist())):
-            print(line((sizes[:, 1] - wy).abs() < 1e-4, f"box width {wy:.2f}"))
-        for lo, hi in ((0.3, 1.0), (1.0, 2.0), (2.0, 3.01)):
-            print(line((mass >= lo) & (mass < hi), f"mass {lo:.1f}-{hi:.1f} kg"))
+        for k, name in ((2, "height"), (1, "width"), (0, "depth")):
+            vals = sorted(set(sizes[:, k].tolist()))
+            if len(vals) <= 6:  # discrete box family (3a-3g)
+                for v in vals:
+                    print(line((sizes[:, k] - v).abs() < 1e-4, f"box {name} {v:.2f}"))
+            else:  # random sizes (3h): bins
+                edges = (0.08, 0.15, 0.25, 0.36) if k == 2 else (0.15, 0.30, 0.45, 0.61)
+                for lo, hi in zip(edges[:-1], edges[1:]):
+                    print(line((sizes[:, k] >= lo) & (sizes[:, k] < hi), f"box {name} {lo:.2f}-{hi:.2f}"))
+        for real in REAL_BOX_SIZES:
+            sel = (sizes - torch.tensor(real, device=dev)).abs().max(dim=1).values < 1e-4
+            if sel.any():
+                print(line(sel, "box " + "x".join(f"{100 * v:.0f}" for v in real)))
+        top = max(3.01, float(mass.max()) + 0.01)
+        for lo, hi in ((0.3, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, top)):
+            if hi > lo:
+                print(line((mass >= lo) & (mass < hi), f"mass {lo:.1f}-{hi:.1f} kg"))
         far = start_dist > 2.0
         print(line(far, "goal > 2 m"))
         fails = ~s & ~(res["fell"] > 0) & ~(res["tipped"] > 0)
