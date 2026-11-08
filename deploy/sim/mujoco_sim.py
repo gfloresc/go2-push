@@ -87,6 +87,9 @@ class Sim:
         self.jq = [self.m.jnt_qposadr[self.m.actuator_trnid[i, 0]] for i in range(12)]
         self.jv = [self.m.jnt_dofadr[self.m.actuator_trnid[i, 0]] for i in range(12)]
         self.d.qpos[self.jq] = SPLAYED if args.splayed else LYING
+        # foot geoms in LowState.foot_force order (FR, FL, RR, RL)
+        self.foot_geoms = [next(g for g in range(self.m.ngeom) if self.m.geom_bodyid[g] == self.m.body(f"{n}_calf").id and self.m.geom_priority[g] == 1)
+                           for n in ("FR", "FL", "RR", "RL")]
         self.temp0 = args.motor_temp
         self.temp = np.full(12, float(args.motor_temp))
         mujoco.mj_forward(self.m, self.d)
@@ -132,6 +135,14 @@ class Sim:
             s.motor_state[i].tau_est = float(self.d.actuator_force[i])
             s.motor_state[i].temperature = int(self.temp[i])
         s.power_v = 31.0
+        force = np.zeros(6)
+        s.foot_force = [0, 0, 0, 0]
+        for c in range(self.d.ncon):
+            con = self.d.contact[c]
+            for leg, g in enumerate(self.foot_geoms):
+                if g in (con.geom1, con.geom2):
+                    mujoco.mj_contactForce(self.m, self.d, c, force)
+                    s.foot_force[leg] += int(abs(force[0]))
         s.imu_state.quaternion = [float(v) for v in self.d.sensor("imu_quat").data]
         s.imu_state.gyroscope = [float(v) for v in self.d.sensor("imu_gyro").data]
         s.imu_state.accelerometer = [float(v) for v in self.d.sensor("imu_acc").data]

@@ -34,19 +34,21 @@ caja (la que tenga camino libre a su tag).
 Se llenan primero los lugares del fondo para que las cajas ya puestas no estorben.
 
 ## Condiciones para no reentrenar
-1. Cajas dentro del rango entrenado: 15-35 cm de fondo, 15-40 cm de ancho, **10-30 cm de alto**.
-   La 52x31x21 y la 19x10x8 quedan fuera; la 23x23x9 casi entra (1 cm más baja). Conseguir 3-4 cajas de
-   cartón tipo 25x25x20 o 30x20x15.
+1. Cajas dentro del rango entrenado (etapa 3h): 15-60 cm de fondo y ancho, 8-35 cm de alto, 0.3-5 kg.
+   Primera prueba con la 52x31x21 y ~1 kg: en MuJoCo la 23x23x9 no alcanza la orientación (ver `policies/push_3h`).
 2. Cajas separadas, camino libre y sin paredes cerca (no hay obstáculos en el entrenamiento: etapa 4).
 3. Sesiones de 4-5 min de trabajo continuo y luego descanso: el muslo delantero derecho se calienta
    ~5 grados C/min agachado y quieto (DAMP automático a 70 grados C).
 
 ## Ingeniería pendiente (en orden)
-1. Percepción en la Jetson: pose 2D de la caja con la RealSense (color + profundidad, `grab_depth.py`) y
-   detección de AprilTags (RealSense y frontal).
-2. Odometría propia patas + IMU (la del modo de fábrica no está en bajo nivel); FAST-LIO con el Mid-360
-   solo si la odometría no alcanza.
-3. `run_push.py` con percepción propia en lugar de mocap; primero desde la PC por cable, luego en la Jetson.
-4. Evaluar 3f/3g en simulación con la cámara real (FOV vertical, pose medida) y elegir.
-5. Máquina de estados: buscar caja, empujar, retroceder, volver a *home*, siguiente caja (E2/E3 agregan el
+Hecho en simulación (2026-11-08): política 3h en `run_push.py`, final con retirada, odometría patas + IMU
+(`go2_deploy/odometry.py`). Falta validar la odometría en el robot: con el modo bajo nivel, las unidades de
+`foot_force` y la deriva real.
+
+1. Percepción en la Jetson: pose 2D de la caja con la RealSense (AprilTag en la tapa, color + profundidad) y
+   tags de piso junto a la meta, nunca debajo (la caja terminaría tapándolos). Corrigen la deriva de la odometría:
+   en MuJoCo, sin corrección, la caja queda a 27 cm de la meta creyendo haber llegado; con tag, a 13 cm.
+2. `run_push.py` con percepción propia en lugar de mocap; primero desde la PC por cable, luego en la Jetson.
+3. Si la deriva sigue siendo excesiva, FAST-LIO con el Mid-360.
+4. Máquina de estados: buscar caja, empujar, retroceder, volver a *home*, siguiente caja (E2/E3 agregan el
    planificador).
