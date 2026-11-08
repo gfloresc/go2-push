@@ -31,8 +31,7 @@ distancia medida a ojo desde el LiDAR de la barbilla a la cara de la caja (±2-3
    vertical, y el caso de caja baja está al revés (la 3g supone que se ve la tapa).
 3. RealSense inclinada al máximo hacia abajo (~43 grados, ver abajo): no ve la cabeza del robot
    y ve la caja durante el contacto, incluso la baja (orilla lejana). Complementa a la frontal, que ve lejos.
-4. Falta: medir en la postura de empuje (h 0.20 m, nariz +11 grados) y revisar que la RealSense inclinada
-   no choque con cajas altas.
+4. Postura de empuje y soporte final: ver las secciones de abajo (2026-11-05 a 2026-11-08).
 
 ## Geometría medida (robot parado en modo de fábrica, 2026-11-05)
 - RealSense: centro a 0.39 m del piso, cara 2 cm adelante del borde de la cabeza (LiDAR de la barbilla),
@@ -41,3 +40,29 @@ distancia medida a ojo desde el LiDAR de la barbilla a la cara de la caja (±2-3
   ±2-3 cm en la distancia se toma 43 ± 3 grados.
 - Con eso ve el piso de 0.19 m a 0.98 m adelante de la cámara.
 - Cámara frontal: centro de la lente a 0.37 m del piso.
+
+## Soporte final de la RealSense sobre la jaula del Mid-360 (2026-11-08)
+Pieza impresa sobre la jaula del LiDAR del lomo; la cámara (carcasa) queda centrada en el cuerpo. Robot
+parado en modo de fábrica (IMU: nariz abajo +3.5 grados). Fotos `videos/fotos/oclusion/{soporte,tilt,grande,baja,chica}_*`.
+
+- Lente a 0.51 m del piso y 12.7 cm (5 in) detrás de la nariz.
+- **Inclinación 36.8 ± 1 grados bajo la horizontal (~33 grados respecto al cuerpo), roll ~1 grado.** Medida
+  ajustando el plano del piso en la profundidad (RANSAC, residuo 2 mm; `deploy/jetson/grab_depth.py` lee Z16 por
+  V4L2 sin librealsense; fx 380-390 px supuesto, ±0.4 grados). Confirmada con una cinta métrica en el piso en
+  la imagen RGB (35-36 grados con la altura medida). La app de nivel del celular daba ~46 grados: no usarla.
+- El lente RGB está en el extremo izquierdo de la D435i: queda ~3 cm a la izquierda del eje del robot
+  (la cinta dio ~4 cm). Por eso la nariz aparece abajo a la derecha de la imagen; se compensa en la calibración.
+- Ve el piso de ~0.2 m a ~1.6 m delante de la nariz. Empujando (cuerpo más bajo, nariz +10 grados) la cámara
+  queda a ~47 grados y ve más de cerca.
+- Sombra en el Mid-360: 12 % de los puntos (sector frontal de -55 a +50 grados de azimut, arriba de ~25 grados
+  de elevación). La franja baja (-7 a +24 grados) queda libre. Con la cámara pegada con cinta 2 cm más
+  adelante era 9 %.
+
+| Caja a 2 cm de la nariz | RealSense (robot parado) |
+|---|---|
+| 52x31x21 | tapa completa con orilla lejana y laterales |
+| 23x23x9 | orilla lejana completa y esquina izquierda; la cabeza tapa la esquina derecha. Alcanza para la pose 2D con tamaño conocido |
+| 19x10x8 | casi nada (fuera del rango de entrenamiento de todos modos) |
+
+Decisión: se queda en ~37 grados. Inclinarla más mueve la cabeza en la imagen junto con la caja (no destapa la
+esquina derecha) y quita alcance al caminar.

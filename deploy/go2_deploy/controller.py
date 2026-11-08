@@ -80,8 +80,9 @@ class Go2Controller:
         if mode == STAND:
             self.q_stand0 = self._read()[2].copy()
         if mode == POLICY:
-            dev = np.abs(self._read()[2] - C.Q_DEFAULT[C.POLICY_TO_SDK])
-            print(f"[CTRL] stand pose error: max {dev.max():.2f} rad ({C.SDK_JOINTS[int(dev.argmax())]})"
+            # hips only: the calves sag ~0.2 rad under the body weight with the stand gains, which is normal
+            dev = np.abs(self._read()[2] - C.Q_DEFAULT[C.POLICY_TO_SDK])[0::3]
+            print(f"[CTRL] stand pose hip error: max {dev.max():.2f} rad ({C.SDK_JOINTS[3 * int(dev.argmax())]})"
                   + ("  <-- feet stuck wide? lie it down and stand again" if dev.max() > 0.15 else ""), flush=True)
             self.policy.reset()
             self.track_err = 0.0
