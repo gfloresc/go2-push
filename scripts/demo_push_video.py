@@ -24,6 +24,9 @@ parser.add_argument("--boxes", type=str, default="0,13,15,2,19,26", help="Env in
 parser.add_argument("--yaw_threshold_deg", type=float, default=8.0)
 parser.add_argument("--pos_threshold", type=float, default=0.10)
 parser.add_argument("--video", type=str, required=True)
+parser.add_argument("--finish", action="store_true", help="After the goal: brake, back off and stand up (push_finish.py).")
+parser.add_argument("--back_speed", type=float, default=0.3)
+parser.add_argument("--back_s", type=float, default=1.6, help="0.3 m/s for 1.6 s backs off ~40 cm.")
 parser.add_argument("--title", type=str, default="Política jerárquica RL (empuje 10 Hz + locomoción 50 Hz), etapa 3e")
 add_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -41,6 +44,11 @@ from PIL import Image, ImageDraw, ImageFont
 import go2_push.tasks  # noqa: F401
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import resolve_task_config
+from go2_push.tasks.push.mdp import box_goal_distance, box_yaw_error
+import push_finish
+
+push_finish.BACK_SPEED, push_finish.BACK_S = args_cli.back_speed, args_cli.back_s
+push_finish.FINISH_S = push_finish.BRAKE_S + args_cli.back_s + push_finish.SETTLE_S
 
 FPS = 10  # one frame per policy step: real time
 _TTF = os.path.join(os.path.dirname(matplotlib.__file__), "mpl-data/fonts/ttf")
@@ -95,6 +103,9 @@ def main():
     ev["goal_yaw_offset"] = (-math.pi, math.pi)
     succ = env_cfg.terminations.success.params
     succ["yaw_threshold"], succ["pos_threshold"] = math.radians(args_cli.yaw_threshold_deg), args_cli.pos_threshold
+    if args_cli.finish:  # the goal is detected here, so the episode goes on after it
+        succ["pos_threshold"] = -1.0
+        env_cfg.episode_length_s += push_finish.FINISH_S + 1.0
     from isaaclab_visualizers.newton.newton_visualizer_cfg import NewtonGLVisualizerCfg
 
     env_cfg.sim.visualizer_cfgs = NewtonGLVisualizerCfg(headless=False, window_width=1280, window_height=720, focal_length=18.0)
@@ -109,6 +120,7 @@ def main():
         base = env.unwrapped
         robot, box = base.scene["robot"], base.scene["box"]
         term = base.termination_manager
+        act = base.action_manager.get_term("joint_pos")
         goal_term = base.command_manager.get_term("box_goal")
         mass = box.data.body_mass.torch.reshape(base.num_envs, -1)[:, 0].cpu()
         viz = next(v for v in base.sim.visualizers if hasattr(v, "render_rgb_array"))
@@ -127,8 +139,28 @@ def main():
 
                 cam, span = target()
                 last, outcome = None, "Tiempo agotado"
+                t_goal, box0, stage = None, None, None
+                posture = torch.zeros(base.num_envs, 2, device=base.device)
+                back_mode = torch.full((base.num_envs,), push_finish.MODES.index("back"), device=base.device)
                 for step in range(int(base.max_episode_length)):
-                    obs, _, dones, _ = env.step(policy(obs))
+                    actions = policy(obs)
+                    if t_goal is not None:
+                        t = torch.full((base.num_envs,), step * base.step_dt - t_goal, device=base.device)
+                        actions[k] = act.commands_to_actions(push_finish.finish_commands(t, posture, back_mode))[k]
+                    obs, _, dones, _ = env.step(actions)
+                    if args_cli.finish:
+                        now = (step + 1) * base.step_dt
+                        if t_goal is None and float(box_goal_distance(base)[k]) < args_cli.pos_threshold and float(box_yaw_error(base).abs()[k]) < math.radians(args_cli.yaw_threshold_deg):
+                            t_goal, box0 = now, box.data.root_pos_w.torch[k, :2].clone()
+                            posture[k] = act.processed_actions[k, 3:]
+                        if t_goal is not None:
+                            el = now - t_goal
+                            stage = "Caja en la meta: frena" if el < push_finish.BRAKE_S else ("Retrocede" if el < push_finish.BRAKE_S + push_finish.BACK_S else "Se levanta y se aleja")
+                            if el >= push_finish.FINISH_S:
+                                moved = 100 * float((box.data.root_pos_w.torch[k, :2] - box0).norm())
+                                err = 100 * float(box_goal_distance(base)[k])
+                                outcome = f"Llegó en {t_goal:.1f} s; al retirarse la caja se movió {moved:.1f} cm, error final {err:.1f} cm"
+                                break
                     cam_state = None
                     if hasattr(base, "box_camera_occluded") and "Blind" in args_cli.task:
                         vis = bool(obs["policy"][k, 4] > 0.5)
@@ -149,7 +181,7 @@ def main():
                     f = viz.render_rgb_array()
                     if f is not None:
                         last = np.asarray(f)[..., :3].copy()
-                        frames.append(caption(last, top, cam=cam_state))
+                        frames.append(caption(last, top, stage, cam=cam_state))
                 if last is not None:
                     frames += [caption(last, top, outcome)] * int(2.0 * FPS)
                 summary.append((top, outcome))
