@@ -46,7 +46,10 @@ Pieza impresa sobre la jaula del LiDAR del lomo; la cámara (carcasa) queda cent
 parado en modo de fábrica (IMU: nariz abajo +3.5 grados). Fotos `videos/fotos/oclusion/{soporte,tilt,grande,baja,chica}_*`.
 
 - Lente a 0.51 m del piso y 12.7 cm (5 in) detrás de la nariz.
-- **Inclinación 36.8 ± 1 grados bajo la horizontal (~33 grados respecto al cuerpo), roll ~1 grado.** Medida
+- **Inclinación final (apretada y marcada): 34.5 grados bajo la horizontal con el robot a +2.3 grados de pitch,
+  es decir 32.2 ± 1 grados respecto al cuerpo; roll 0.6 grados; lente a 0.51 m del piso.** Al apretarla se movió
+  y se reajustó midiendo en vivo. Las fotos de cajas de la tabla son de antes del reajuste (36.8 grados con el
+  robot a +3.5, 33.3 respecto al cuerpo: 1 grado de diferencia). Medida
   ajustando el plano del piso en la profundidad (RANSAC, residuo 2 mm; `deploy/jetson/grab_depth.py` lee Z16 por
   V4L2 sin librealsense; fx 380-390 px supuesto, ±0.4 grados). Confirmada con una cinta métrica en el piso en
   la imagen RGB (35-36 grados con la altura medida). La app de nivel del celular daba ~46 grados: no usarla.
@@ -64,5 +67,5 @@ parado en modo de fábrica (IMU: nariz abajo +3.5 grados). Fotos `videos/fotos/o
 | 23x23x9 | orilla lejana completa y esquina izquierda; la cabeza tapa la esquina derecha. Alcanza para la pose 2D con tamaño conocido |
 | 19x10x8 | casi nada (fuera del rango de entrenamiento de todos modos) |
 
-Decisión: se queda en ~37 grados. Inclinarla más mueve la cabeza en la imagen junto con la caja (no destapa la
+Decisión: ~33 grados respecto al cuerpo (~35 grados del piso con el robot parado de fábrica). Inclinarla más mueve la cabeza en la imagen junto con la caja (no destapa la
 esquina derecha) y quita alcance al caminar.
