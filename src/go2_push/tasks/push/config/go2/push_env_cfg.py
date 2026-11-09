@@ -381,3 +381,26 @@ class Go2PushWideFlatEnvCfg(Go2PushBlindTopFlatEnvCfg):
         ev = self.events.reset_box_and_goal.params
         ev["sizes"], ev["box_distance"] = sizes, (0.9, 1.7)
         self.events.box_mass.params["mass_distribution_params"] = (0.3, 5.0)
+
+
+@configclass
+class Go2PushPostureFlatEnvCfg(Go2PushWideFlatEnvCfg):
+    """Stage 3i: over locomotion 1j, walks at the normal height and crouches only by the box, as much as the box needs.
+
+    3h went crouched from 1.1 m away and used the same posture for 9 and 21 cm boxes. Continued from 3h (same
+    observations and actions).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.actions.joint_pos.policy_path = os.path.join(PROJECT_ROOT, "policies/locomotion_1j/policy.pt")
+        # as in the 1j training: the legs collide with each other; room for those contacts and the box
+        for props in self.scene.robot.spawn.articulation_props:
+            if hasattr(props, "self_collision_enabled"):
+                props.self_collision_enabled = True
+            if hasattr(props, "enabled_self_collisions"):
+                props.enabled_self_collisions = True
+        self.sim.physics.newton_mjwarp.solver_cfg.nconmax = 90
+        self.sim.physics.newton_mjwarp.solver_cfg.njmax = 170
+        self.rewards.low_posture = None
+        self.rewards.posture_for_box = RewTerm(func=mdp.posture_for_box, weight=-200.0, params={"head_x": HEAD_FRONT_X})

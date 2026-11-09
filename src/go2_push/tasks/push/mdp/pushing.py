@@ -350,6 +350,46 @@ def low_posture_cost(env, h_ref: float = 0.22, action_name: str = "joint_pos") -
     return torch.square((h_ref - h_cmd).clamp(min=0.0))
 
 
+def head_box_distance(env, head_x: float, command_name: str = "box_goal", robot_cfg=SceneEntityCfg("robot"), box_cfg=SceneEntityCfg("box")) -> torch.Tensor:
+    """Horizontal distance [m] from the front of the head to the box footprint (zero when over or touching it)."""
+    robot, box = env.scene[robot_cfg.name], env.scene[box_cfg.name]
+    yaw_r, yaw_b = _yaw(robot.data.root_quat_w.torch), _yaw(box.data.root_quat_w.torch)
+    head = robot.data.root_pos_w.torch[:, :2] + head_x * torch.stack((torch.cos(yaw_r), torch.sin(yaw_r)), dim=1)
+    rel = head - box.data.root_pos_w.torch[:, :2]
+    c, s = torch.cos(yaw_b), torch.sin(yaw_b)
+    local = torch.stack((c * rel[:, 0] + s * rel[:, 1], -s * rel[:, 0] + c * rel[:, 1]), dim=1)
+    half = 0.5 * env.command_manager.get_term(command_name).box_size[:, :2]
+    return torch.linalg.norm((local.abs() - half).clamp_min(0.0), dim=1)
+
+
+def posture_for_box(
+    env,
+    head_x: float,
+    near: float = 0.20,
+    far: float = 0.40,
+    h_normal: float = 0.27,
+    contact_ratio: float = 0.45,
+    z_min: float = 0.09,
+    z_max: float = 0.24,
+    head_dz: float = -0.03,
+    action_name: str = "joint_pos",
+    command_name: str = "box_goal",
+) -> torch.Tensor:
+    """Squared posture error [m^2]: walk at the normal height, crouch only by the box, to a height that depends on it.
+
+    Far from the box the commanded height and nose-down pitch should be the normal ones. Close to it, the centre of
+    the head should be a little below the centre of the box (``contact_ratio`` of its height), within what the head
+    can reach. In between, the two blend linearly.
+    """
+    cmd = env.action_manager.get_term(action_name).processed_actions
+    h, pitch = cmd[:, 3], cmd[:, 4]
+    lever = head_x * torch.sin(pitch)
+    z_head = h + head_dz - lever
+    z_goal = (contact_ratio * env.command_manager.get_term(command_name).box_size[:, 2]).clamp(z_min, z_max)
+    away = ((head_box_distance(env, head_x, command_name) - near) / (far - near)).clamp(0.0, 1.0)
+    return away * (torch.square(h - h_normal) + torch.square(lever)) + (1.0 - away) * torch.square(z_head - z_goal)
+
+
 def box_tilt_cost(env, free_deg: float = 5.0, box_cfg=SceneEntityCfg("box")) -> torch.Tensor:
     """Squared box tilt [rad^2] beyond ``free_deg``: warns before the box tips over."""
     box = env.scene[box_cfg.name]
