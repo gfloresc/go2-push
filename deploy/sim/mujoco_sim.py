@@ -166,6 +166,7 @@ def main():
     p.add_argument("--motor_temp", type=float, default=35.0, help="initial motor temperature [C]")
     p.add_argument("--video", type=str, default=None)
     p.add_argument("--fps", type=int, default=25)
+    p.add_argument("--camera", type=float, nargs=3, default=(-135.0, -22.0, 2.4), metavar=("AZIMUTH", "ELEVATION", "DISTANCE"))
     p.add_argument("--log", type=str, default=None)
     p.add_argument("--stop_on_damp", action="store_true", help="end when the controller switches to damping")
     p.add_argument("--mocap_port", type=int, default=None, help="send robot/box poses at 50 Hz to localhost")
@@ -178,7 +179,7 @@ def main():
     if args.video:
         renderer = mujoco.Renderer(sim.m, 720, 1280)
         cam = mujoco.MjvCamera()
-        cam.type, cam.distance, cam.azimuth, cam.elevation = mujoco.mjtCamera.mjCAMERA_FREE, 2.4, -135.0, -22.0
+        cam.type, cam.distance, cam.azimuth, cam.elevation = mujoco.mjtCamera.mjCAMERA_FREE, args.camera[2], args.camera[0], args.camera[1]
         cam.lookat[:] = sim.d.qpos[:3]
     log = []
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if args.mocap_port else None

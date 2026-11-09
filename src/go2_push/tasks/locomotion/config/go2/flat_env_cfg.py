@@ -244,3 +244,38 @@ class Go2LocoFlatRealEnvCfg(Go2LocoFlatEnvCfg):
             interval_range_s=(5.0, 10.0),
             params={"velocity_range": {"x": (-0.5, 0.5), "y": (-0.5, 0.5)}},
         )
+
+
+# Foot x in the base frame of the default joint pose: (0.178 - 0.271) / 2 (front and rear legs)
+GO2_NOMINAL_STANCE_X = -0.0465
+GO2_FEET = SceneEntityCfg("robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True)
+
+
+@configclass
+class Go2LocoFlatStanceEnvCfg(Go2LocoFlatRealEnvCfg):
+    """Stage 1j: the stance of 1i is corrected after two sideways falls on the real robot.
+
+    On the robot 1i walks with the front feet 18-21 cm apart (nominal 34.5 cm), the rear feet 41-43 cm apart and
+    the weight forward; a side swap crossed the front feet. The legs now collide with each other, the stance is
+    penalized, and part of the episodes keep swapping the lateral direction.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        # legs collide with each other; more contacts per world than the 35 of the base configuration
+        for props in self.scene.robot.spawn.articulation_props:
+            if hasattr(props, "self_collision_enabled"):
+                props.self_collision_enabled = True
+            if hasattr(props, "enabled_self_collisions"):
+                props.enabled_self_collisions = True
+        self.sim.physics.newton_mjwarp.solver_cfg.nconmax = 70
+        self.sim.physics.newton_mjwarp.solver_cfg.njmax = 130
+        self.rewards.feet_lateral_stance = RewTerm(
+            func=mdp.feet_lateral_stance, weight=-3.0, params={"sep_range": (0.30, 0.38), "asset_cfg": GO2_FEET}
+        )
+        self.rewards.stance_center_x = RewTerm(
+            func=mdp.stance_center_x,
+            weight=-4.0,
+            params={"command_name": "base_velocity", "nominal_x": GO2_NOMINAL_STANCE_X, "tolerance": 0.01, "asset_cfg": GO2_FEET},
+        )
+        self.commands.base_velocity.rel_lateral_reversal_envs = 0.25

@@ -25,6 +25,7 @@ parser.add_argument("--checkpoint", type=str, required=True)
 parser.add_argument("--num_envs", type=int, default=540)
 parser.add_argument("--yaw_threshold_deg", type=float, default=None, help="Also require the goal yaw (stage 3b).")
 parser.add_argument("--pos_threshold", type=float, default=None, help="Goal position tolerance [m] (with --yaw_threshold_deg).")
+parser.add_argument("--max_vy", type=float, default=None, help="Limit the lateral speed the policy can command [m/s].")
 parser.add_argument("--video", type=str, default=None)
 parser.add_argument("--out", type=str, default=None)
 add_launcher_args(parser)
@@ -103,7 +104,11 @@ def main():
             for step in range(int(base.max_episode_length)):
                 # metrics are read before the step so a reset does not overwrite them
                 dist, yaw_err = box_goal_distance(base), box_yaw_error(base).abs()
-                obs, _, dones, _ = env.step(policy(obs))
+                actions = policy(obs)
+                if args_cli.max_vy is not None:  # the raw action maps to vy in (-0.3, 0.3)
+                    actions = actions.clone()
+                    actions[:, 1] = actions[:, 1].clamp(-args_cli.max_vy / 0.3, args_cli.max_vy / 0.3)
+                obs, _, dones, _ = env.step(actions)
                 body = box_body_contact(base) > 0
                 fb = base.scene["box_contact_body"].data.force_matrix_w.torch[:, 0].norm(dim=-1) > 1.0
                 part_steps = (fb & ~done.unsqueeze(1)).sum(0) + (0 if part_steps is None else part_steps)

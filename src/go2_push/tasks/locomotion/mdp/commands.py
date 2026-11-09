@@ -87,6 +87,8 @@ class PostureVelocityCommand(UniformVelocityCommand):
         self.metrics["error_pitch"] = torch.zeros(self.num_envs, device=self.device)
         self._error_h_sum = torch.zeros(self.num_envs, device=self.device)
         self._error_pitch_sum = torch.zeros(self.num_envs, device=self.device)
+        self._reversal = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._reversal_sign = torch.ones(self.num_envs, device=self.device)
 
     @property
     def command(self) -> torch.Tensor:
@@ -105,6 +107,7 @@ class PostureVelocityCommand(UniformVelocityCommand):
         self.metrics["error_pitch"][ids] = self._error_pitch_sum[ids] / denom
         index_fill_(self._error_h_sum, ids, 0.0)
         index_fill_(self._error_pitch_sum, ids, 0.0)
+        self._reversal[ids] = torch.rand_like(self._reversal[ids], dtype=torch.float) < self.cfg.rel_lateral_reversal_envs
         return super().reset(env_ids)
 
     def _resample_command(self, env_ids: Sequence[int]):
@@ -147,6 +150,19 @@ class PostureVelocityCommand(UniformVelocityCommand):
         slow = ~push & (torch.rand(n, device=self.device) < self.cfg.rel_slow_envs)
         slow_scale = torch.empty(n, device=self.device).uniform_(*self.cfg.slow_scale_range)
         vel = torch.where(slow.unsqueeze(1), vel * slow_scale.unsqueeze(1), vel)
+        # lateral reversals: these envs swap sides at every resample, half of them in the nominal posture and the
+        # rest in the sampled one (the pushing policy moves sideways while crouched), some with a forward component
+        rev = self._reversal[env_ids]
+        if rev.any():
+            self._reversal_sign[env_ids] = -self._reversal_sign[env_ids]
+            keep_nominal = rev & (torch.rand(n, device=self.device) < 0.5)
+            h = torch.where(keep_nominal, torch.full_like(h, self.cfg.nominal_height), h)
+            pitch = torch.where(keep_nominal, torch.zeros_like(pitch), pitch)
+            vy = self._reversal_sign[env_ids] * torch.empty(n, device=self.device).uniform_(*self.cfg.reversal_speed_range)
+            vx = torch.empty(n, device=self.device).uniform_(0.0, 0.6) * (torch.rand(n, device=self.device) < 0.5)
+            vel = torch.where(rev.unsqueeze(1), torch.stack([vx, vy, torch.zeros_like(vx)], dim=1), vel)
+            period = torch.empty(n, device=self.device).uniform_(*self.cfg.reversal_period_range)
+            self.time_left[env_ids] = torch.where(rev, period, self.time_left[env_ids])
         # scale velocities down near the boundary of the reachable set
         scale = (posture_slack(h, pitch, self.cfg.limits) / self.cfg.full_speed_slack).clamp(0.0, 1.0)
         vel[:, :2] *= scale.unsqueeze(1)
@@ -201,6 +217,12 @@ class PostureVelocityCommandCfg(UniformVelocityCommandCfg):
     """Fraction of non-pushing envs whose velocities are scaled by :attr:`slow_scale_range`."""
     slow_scale_range: tuple[float, float] = (0.1, 0.5)
     """Scale range for slow commands."""
+    rel_lateral_reversal_envs: float = 0.0
+    """Fraction of episodes that keep swapping the lateral direction."""
+    reversal_period_range: tuple[float, float] = (1.0, 2.0)
+    """Time between side swaps [s]."""
+    reversal_speed_range: tuple[float, float] = (0.2, 0.5)
+    """Lateral speed of the side swaps [m/s]."""
     full_speed_slack: float = 0.025
     """Posture slack [m] above which the full velocity range is allowed."""
     min_yaw_scale: float = 0.3
