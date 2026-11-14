@@ -1,6 +1,6 @@
 """One captioned video from a push_suite.sh run (title card, one clip per case, outcome held 2 s).
 
-    python sim/compose_push_video.py <out_dir> <video.mp4>
+    python sim/compose_push_video.py <out_dir> <video.mp4> [policies label]
 """
 
 import glob
@@ -46,12 +46,12 @@ def title_card(shape, lines):
     return np.asarray(im)
 
 
-def main(out_dir, video):
+def main(out_dir, video, label="empuje 3e + locomoción 1i"):
     clips = sorted(glob.glob(os.path.join(out_dir, "c*.mp4")), key=lambda p: int(re.findall(r"c(\d+)", p)[-1]))
     shape = np.asarray(next(iter(imageio.get_reader(clips[0])))).shape
     intro = title_card(shape, [
         ("Go2: empuje de cajas con la cabeza, prueba sim2sim", FONT_T),
-        ("Políticas de Isaac Lab (empuje 3e + locomoción 1i) en MuJoCo con el modelo de Unitree", FONT),
+        (f"Políticas de Isaac Lab ({label}) en MuJoCo con el modelo de Unitree", FONT),
         ("Mismo código que en el robot real: unitree_sdk2 (DDS) + poses tipo OptiTrack", FONT),
     ])
     out = imageio.get_writer(video, fps=FPS, codec="libx264", quality=8, macro_block_size=8)
@@ -64,7 +64,7 @@ def main(out_dir, video):
         dx, dy, dz, m, mu = (float(v) for v in meta[1:6])
         top = f"Caja {i + 1}/{len(clips)}:  {100 * dx:.0f} × {100 * dy:.0f} × {100 * dz:.0f} cm,  {m:.1f} kg,  μ = {mu:.1f}"
         res = re.search(r"\[RESULT\] (.*)", ctrl).group(1)
-        r = re.match(r"success in ([\d.]+) s \(error ([\d.]+) cm, ([+-][\d.]+) deg\)", res)
+        r = re.match(r"success in ([\d.]+) s \((?:true )?error ([\d.]+) cm, ([+-][\d.]+) deg\)", res)
         bottom = (f"Éxito en {r.group(1)} s: error {r.group(2)} cm, {r.group(3).replace('-', '−')}°" if r
                   else "Falla: " + res)
         reader = imageio.get_reader(path)

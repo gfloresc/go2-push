@@ -7,11 +7,18 @@ follow-camera video, logs the ground truth and sends the robot and box poses as 
 system would (``go2_deploy/mocap.py``). The box geom has the highest priority, so its friction is
 the one used against the floor and the robot.
 
+``--tags PORT`` adds the printed AprilTags (box lid, ``--floor_tag`` on the floor) and the RealSense RGB camera on the
+trunk (1280x720, ``go2_deploy.tags`` pose and assumed intrinsics); every 0.1 s it renders that camera, runs the same
+detector as the Jetson and sends the detections to PORT (``go2_deploy.tag_link``). The video then shows the camera
+view with the detections in a corner.
+
     MUJOCO_GL=egl python sim/mujoco_sim.py --duration 60 --video out.mp4 --log truth.npz
 """
 
 import argparse
 import os
+import queue
+import signal
 import socket
 import sys
 import threading
@@ -25,6 +32,10 @@ from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowCmd_, LowState_
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from go2_deploy import mocap  # noqa: E402
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+TAG_PNG = os.path.join(REPO, "docs", "apriltags", "tag36h11_id{:05d}.png")
+CAM_W, CAM_H, CAM_F = 1280, 720, 920.0  # RealSense RGB, assumed intrinsics (as go2_deploy/test_tags_synthetic.py)
 
 GO2_DIR = os.path.expanduser("~/unitree/unitree_mujoco/unitree_robots/go2")
 LYING = [0.0, 1.36, -2.65] * 4  # SDK order, joints folded, belly on the ground
@@ -42,6 +53,7 @@ SCENE = """<mujoco model="go2 deploy scene">
     <texture type="2d" name="grid" builtin="checker" mark="edge" rgb1="0.80 0.80 0.79" rgb2="0.70 0.70 0.69"
       markrgb="0.55 0.55 0.55" width="300" height="300"/>
     <material name="grid" texture="grid" texuniform="true" texrepeat="2 2" reflectance="0.0"/>
+    {assets}
   </asset>
   <worldbody>
     <light pos="0 0 4" dir="0.2 0.3 -1" directional="true" diffuse="0.5 0.5 0.5" castshadow="false"/>
@@ -52,23 +64,80 @@ SCENE = """<mujoco model="go2 deploy scene">
 
 BOX = """<body name="box" pos="{x} {y} {z}" euler="0 0 {yaw}"><freejoint/>
       <geom name="box" type="box" size="{hx} {hy} {hz}" mass="{m}" friction="{mu} 0.005 0.0001" priority="2" condim="3" rgba="0.80 0.69 0.52 1"/>
+      {lid}
     </body>
     <geom name="goal" type="box" size="{hx} {hy} 0.003" pos="{gx} {gy} 0.003" euler="0 0 {gyaw}"
       contype="0" conaffinity="0" rgba="0.2 0.75 0.5 0.6"/>"""
 
 
+TAG_YAW_OFFSET = -np.pi / 2  # texture up is +y of the plate; the tag +y (caption side) goes along the yaw
+
+
+def tag_texture(i, side, path):
+    """PNG of tag ``i``: its black square plus a 2 cm white margin, as cut from the printed sheet. Returns half size."""
+    import cv2
+
+    img = cv2.imread(TAG_PNG.format(i), cv2.IMREAD_GRAYSCALE)
+    ys, xs = np.where(img < 128)
+    x0, x1, y0 = xs.min(), xs.max() + 1, ys.min()
+    sq = cv2.resize(img[y0:y0 + (x1 - x0), x0:x1], (480, 480), interpolation=cv2.INTER_NEAREST)
+    pad = round(480 * 0.02 / side)
+    cv2.imwrite(path, cv2.cvtColor(cv2.copyMakeBorder(sq, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255), cv2.COLOR_GRAY2BGR))
+    return side / 2 + 0.02
+
+
+def tag_assets(ids):
+    from go2_deploy.tags import TAG_SIZE
+
+    out, half = [], {}
+    os.makedirs(os.path.join(GO2_DIR, "_tags"), exist_ok=True)
+    for i in ids:
+        path = os.path.join(GO2_DIR, "_tags", f"tag{i}.png")
+        half[i] = tag_texture(i, TAG_SIZE[i], path)
+        out.append(f'<texture name="tag{i}" type="2d" file="{path}"/><material name="tag{i}" texture="tag{i}" '
+                   f'texrepeat="1 1" specular="0" shininess="0" reflectance="0"/>')
+    return "\n    ".join(out), half
+
+
+def tag_geom(i, half, x, y, z, yaw_deg):
+    """Tag plate; the Unitree model compiles angles in radians."""
+    # a thin plate, not a plane (planes are only allowed in static bodies); no mass, no contacts
+    return (f'<geom type="box" size="{half} {half} 0.0005" pos="{x} {y} {z}" euler="0 0 {np.radians(yaw_deg) + TAG_YAW_OFFSET}" '
+            f'material="tag{i}" contype="0" conaffinity="0" mass="0" group="1"/>')
+
+
 class Sim:
     def __init__(self, args):
-        extra = ""
+        extra, assets = "", ""
+        box_tag = None
+        if args.tags is not None:
+            from go2_deploy.tags import BOX_TAGS
+
+            box_tag = next((i for i, sz in BOX_TAGS.items() if args.box and np.allclose(sz, args.box[:3])), None)
+            ids = sorted({*(t[0] for t in args.floor_tag), *([box_tag] if box_tag is not None else [])})
+            assets, half = tag_assets([int(i) for i in ids])
+            for i, x, y, yaw in args.floor_tag:
+                extra += tag_geom(int(i), half[int(i)], x, y, 0.0006, yaw) + "\n    "
         if args.box:
             dx, dy, dz, m = args.box
             gx, gy, gyaw = args.goal
-            extra = BOX.format(x=args.box_xy[0], y=args.box_xy[1], yaw=args.box_yaw, z=dz / 2 + 0.002, hx=dx / 2, hy=dy / 2,
-                               hz=dz / 2, m=m, mu=args.box_friction, gx=gx, gy=gy, gyaw=gyaw)
+            lid = tag_geom(box_tag, half[box_tag], 0, 0, dz / 2 + 0.0006, 0.0) if box_tag is not None else ""
+            extra += BOX.format(x=args.box_xy[0], y=args.box_xy[1], yaw=args.box_yaw, z=dz / 2 + 0.002, hx=dx / 2, hy=dy / 2,
+                                hz=dz / 2, m=m, mu=args.box_friction, gx=gx, gy=gy, gyaw=gyaw, lid=lid)
         path = os.path.join(GO2_DIR, "_deploy_scene.xml")
         with open(path, "w") as f:
-            f.write(SCENE.format(extra=extra))
-        self.m = mujoco.MjModel.from_xml_path(path)
+            f.write(SCENE.format(extra=extra, assets=assets))
+        spec = mujoco.MjSpec.from_file(path)
+        if args.tags is not None:
+            from go2_deploy.tags import CAM_POS_B, CAM_TILT, camera_to_body
+
+            # MuJoCo cameras look along -z with +y up: optical (x right, y down, z forward) -> diag(1, -1, -1)
+            q = np.zeros(4)
+            tilt = CAM_TILT if args.cam_tilt is None else np.radians(args.cam_tilt)
+            mujoco.mju_mat2Quat(q, (camera_to_body(tilt) @ np.diag([1.0, -1.0, -1.0])).ravel())
+            spec.body("base_link").add_camera(name="realsense", pos=CAM_POS_B.tolist(), quat=q.tolist(),
+                                              fovy=float(np.degrees(2 * np.arctan(CAM_H / 2 / CAM_F))))
+        self.m = spec.compile()
         self.d = mujoco.MjData(self.m)
         self.m.opt.timestep = args.dt
         if args.foot_friction is not None:
@@ -150,6 +219,40 @@ class Sim:
         self.pub.Write(s)
 
 
+def detect_loop(frames_q, port, view):
+    """Camera side, as on the Jetson: detect the tags in each frame and send them (``go2_deploy.tag_link``)."""
+    import cv2
+
+    from go2_deploy import tag_link
+    from go2_deploy.tags import TagDetector
+
+    det = TagDetector(np.array([[CAM_F, 0.0, CAM_W / 2], [0.0, CAM_F, CAM_H / 2], [0.0, 0.0, 1.0]]))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    while True:
+        t, rgb = frames_q.get()
+        tags = det.detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+        tag_link.send(sock, ("127.0.0.1", port), t, tags)
+        img = rgb.copy()
+        for tg in tags:
+            c = tg.corners.astype(np.int32)
+            cv2.polylines(img, [c], True, (40, 200, 90), 4)
+            cv2.putText(img, f"ID {tg.id}", tuple(c[0] + np.array([0, -12])), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (40, 200, 90), 3)
+        view["img"] = cv2.resize(img, (448, 252), interpolation=cv2.INTER_AREA)
+
+
+def inset(img, small):
+    """Camera view with its detections in the top right corner of a video frame."""
+    import cv2
+
+    img = img.copy()
+    h, w = small.shape[:2]
+    x0, y0 = img.shape[1] - w - 16, 16
+    img[y0 - 3:y0 + h + 3, x0 - 3:x0 + w + 3] = 255
+    img[y0:y0 + h, x0:x0 + w] = small
+    cv2.putText(img, "RealSense RGB + detector", (x0, y0 + h + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (30, 30, 30), 2)
+    return img
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--duration", type=float, default=60.0)
@@ -170,17 +273,29 @@ def main():
     p.add_argument("--log", type=str, default=None)
     p.add_argument("--stop_on_damp", action="store_true", help="end when the controller switches to damping")
     p.add_argument("--mocap_port", type=int, default=None, help="send robot/box poses at 50 Hz to localhost")
+    p.add_argument("--tags", type=int, default=None, metavar="PORT", help="render the RealSense, detect AprilTags, send to PORT")
+    p.add_argument("--floor_tag", type=float, nargs=4, action="append", default=[], metavar=("ID", "X", "Y", "YAW_DEG"),
+                   help="floor tag; YAW_DEG is the direction of its caption side (tag +y)")
+    p.add_argument("--cam_tilt", type=float, default=None, help="RealSense tilt [deg] (default go2_deploy.tags.CAM_TILT)")
     args = p.parse_args()
 
     ChannelFactoryInitialize(1, "lo")
     sim = Sim(args)
-    renderer = cam = None
-    frames = []
+    renderer = cam = writer = None
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())  # a killed run still closes its video and log
     if args.video:
+        import imageio.v2 as imageio
+
+        writer = imageio.get_writer(args.video, fps=args.fps, codec="libx264", quality=8, macro_block_size=8)
         renderer = mujoco.Renderer(sim.m, 720, 1280)
         cam = mujoco.MjvCamera()
         cam.type, cam.distance, cam.azimuth, cam.elevation = mujoco.mjtCamera.mjCAMERA_FREE, args.camera[2], args.camera[0], args.camera[1]
         cam.lookat[:] = sim.d.qpos[:3]
+    cam_renderer, frames_q, view = None, None, {"img": None}
+    if args.tags is not None:
+        cam_renderer, frames_q = mujoco.Renderer(sim.m, CAM_H, CAM_W), queue.Queue(maxsize=1)
+        threading.Thread(target=detect_loop, args=(frames_q, args.tags, view), daemon=True).start()
     log = []
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if args.mocap_port else None
     n_steps, render_every = int(args.duration / args.dt), max(1, round(1.0 / (args.fps * args.dt)))
@@ -189,6 +304,8 @@ def main():
     print("[SIM] running", flush=True)
     active = False
     for k in range(n_steps):
+        if stop.is_set():
+            break
         sim.step()
         if args.stop_on_damp and sim.cmd is not None:
             stiff = bool(np.any(sim.cmd[0] > 0))
@@ -202,6 +319,14 @@ def main():
             log.append(np.concatenate([[time.time(), d.time], d.qpos[:7], d.qvel[:6], box, boxq]))
             if udp is not None:
                 mocap.send(udp, ("127.0.0.1", args.mocap_port), d.time, d.qpos[:7], np.concatenate([box, boxq]))
+        if cam_renderer is not None and k % round(0.1 / args.dt) == 0:  # RealSense frame for the detector, 10 Hz
+            cam_renderer.update_scene(sim.d, camera="realsense")
+            frame = (sim.d.time, cam_renderer.render().copy())
+            try:
+                frames_q.get_nowait()  # the detector is late: drop the old frame, as a camera driver does
+            except queue.Empty:
+                pass
+            frames_q.put(frame)
         if renderer is not None and k % render_every == 0:
             target = sim.d.qpos[:3].copy()
             if sim.box_id >= 0:
@@ -209,7 +334,10 @@ def main():
             cam.lookat[:] = 0.9 * cam.lookat + 0.1 * target if k else target
             cam.lookat[2] = 0.2
             renderer.update_scene(sim.d, cam)
-            frames.append(renderer.render().copy())
+            img = renderer.render()  # frame by frame: 75 s of 720p in memory is about 5 GB
+            if view["img"] is not None:
+                img = inset(img, view["img"])
+            writer.append_data(img)
         wait = t0 + (k + 1) * args.dt - time.monotonic()
         if wait > 0:
             time.sleep(wait)
@@ -218,11 +346,9 @@ def main():
     print(f"[SIM] done, {late} steps more than 20 ms behind real time", flush=True)
     if args.log:
         np.save(args.log, np.array(log))
-    if frames:
-        import imageio.v2 as imageio
-
-        imageio.mimwrite(args.video, frames, fps=args.fps, codec="libx264", quality=8, macro_block_size=8)
-        print(f"[SIM] video {args.video} ({len(frames)} frames)", flush=True)
+    if writer is not None:
+        writer.close()
+        print(f"[SIM] video {args.video}", flush=True)
     os._exit(0)
 
 

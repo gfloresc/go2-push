@@ -12,8 +12,12 @@ Simulation::
 robot, as on the real robot; ``--tag_correct`` adds a simulated floor tag beside the goal. After the goal the robot
 brakes, backs off and stands up (``go2_deploy.push.FinishSequence``).
 
-Robot: ``--iface <eth> --remote``: START stands up, A starts pushing, B damps (latched). It still needs a mocap
-bridge: the on-board perception is not written yet.
+``--tags PORT``: on-board perception. The box and the goal come from AprilTag detections (``go2_deploy.tag_link``, sent
+by the Jetson or by ``sim/mujoco_sim.py --tags PORT``), the robot pose from leg odometry started where the robot is
+when pushing starts (that is the frame of ``--goal``), corrected with the GOAL floor tag. In simulation the mocap
+packets are still read, only to measure the true error.
+
+Robot: ``--iface <eth> --remote``: START stands up, A starts pushing, B damps (latched).
 """
 
 import argparse
@@ -32,7 +36,9 @@ from go2_deploy.controller import DAMP, PASSIVE, POLICY, STAND, Go2Controller
 from go2_deploy.locomotion import projected_gravity
 from go2_deploy.mocap import MocapReceiver
 from go2_deploy.odometry import LegOdometry, quat_to_matrix
+from go2_deploy import tags as TG
 from go2_deploy.push import FinishSequence, PushPolicy, box_yaw_error, camera_model, to_yaw_frame, yaw_from_quat
+from go2_deploy.tag_link import TagReceiver
 from run_loco import ROOT, release_sport_mode, remote
 
 # simulated floor tag: beside the goal (the box ends on top of the goal), inside the RealSense floor footprint
@@ -60,6 +66,12 @@ def main():
     p.add_argument("--mocap_port", type=int, default=9870)
     p.add_argument("--timeout", type=float, default=50.0, help="episode length used in training [s]")
     p.add_argument("--max_mocap_age", type=float, default=0.2)
+    p.add_argument("--tags", type=int, default=None, metavar="PORT", help="box and goal from AprilTag detections on PORT")
+    p.add_argument("--goal_tag_gain", type=float, default=0.3, help="odometry correction per GOAL tag sighting")
+    p.add_argument("--max_tag_err", type=float, default=2.0, help="reject detections with a larger reprojection error [px]")
+    p.add_argument("--home_tag", type=float, nargs=3, default=(1.2, -0.5, 0.0), metavar=("X", "Y", "YAW"),
+                   help="HOME floor tag in the goal frame (yaw of its caption side); sets the odometry before pushing")
+    p.add_argument("--cam_tilt", type=float, default=None, help="RealSense tilt [deg] (default go2_deploy.tags.CAM_TILT)")
     p.add_argument("--remote", action="store_true")
     p.add_argument("--log", type=str, default=None)
     args = p.parse_args()
@@ -73,17 +85,23 @@ def main():
             sys.exit(0)
         release_sport_mode()
 
-    mocap = MocapReceiver(args.mocap_port)
+    use_mocap = args.sim or args.tags is None  # with tags on the robot there is no ground truth
+    mocap = MocapReceiver(args.mocap_port) if use_mocap else None
+    tag_rx = TagReceiver(args.tags) if args.tags is not None else None
+    box_tag = next((i for i, sz in TG.BOX_TAGS.items() if np.allclose(sz, args.box)), None)
+    if tag_rx is not None and box_tag is None:
+        sys.exit(f"no tag is assigned to a {args.box} box (go2_deploy/tags.py BOX_TAGS)")
+    tilt = {} if args.cam_tilt is None else {"tilt": math.radians(args.cam_tilt)}
     push = PushPolicy(args.push_policy, args.box, args.goal)
     ctrl = Go2Controller(args.policy)
     ctrl.start()
     ctrl.wait_for_state()
     t0 = time.monotonic()
-    while mocap.get() is None:
+    while (mocap is not None and mocap.get() is None) or (tag_rx is not None and tag_rx.get() is None):
         if time.monotonic() - t0 > 5.0:
-            sys.exit("no mocap packets: check the bridge and --mocap_port")
+            sys.exit("no mocap or tag packets: check the bridge / camera and the ports")
         time.sleep(0.01)
-    print("[RUN] LowState and mocap received", flush=True)
+    print("[RUN] LowState and " + ("mocap" if tag_rx is None else "tag detections") + " received", flush=True)
 
     if not args.remote:
         ctrl.set_mode(STAND)
@@ -91,6 +109,8 @@ def main():
     result, prev, log = "aborted", {}, []
     odom = LegOdometry()
     finish, tag_seen = None, 0
+    last_tag_seq, box_seen, goal_seen, home_seen = 0, 0, 0, 0
+    box_tag_meas = None  # (x, y, yaw) of the box in the odometry frame from this step's detection
     try:
         while True:
             now = time.monotonic()
@@ -114,20 +134,60 @@ def main():
                 result = "damped: " + ctrl.reason
                 break
 
-            m = mocap.get()
-            robot, box, vel_w, age = m
-            box_xyyaw = np.array([box[0], box[1], yaw_from_quat(box[3:7])])
-            e_pos = math.hypot(box[0] - args.goal[0], box[1] - args.goal[1])
-            e_yaw = box_yaw_error(box_xyyaw[2], args.goal[2], args.box)
             s = ctrl.state
             q_s, dq_s = [s.motor_state[i].q for i in range(12)], [s.motor_state[i].dq for i in range(12)]
             quat_s, gyro_s = np.array(s.imu_state.quaternion), np.array(s.imu_state.gyroscope)
             est_xy, est_yaw, est_vel = odom.update(q_s, dq_s, quat_s, gyro_s, s.foot_force, C.POLICY_DT)
+            if mocap is not None:
+                robot, box, vel_w, age = mocap.get()
+            else:  # robot without ground truth: the estimates stand in for it in the log and the result
+                last = push.last_seen if push.last_seen is not None else np.zeros(3)
+                c_l, s_l = math.cos(last[2] / 2), math.sin(last[2] / 2)
+                robot = np.array([est_xy[0], est_xy[1], 0.0, math.cos(est_yaw / 2), 0.0, 0.0, math.sin(est_yaw / 2)])
+                box, vel_w, age = np.array([last[0], last[1], args.box[2] / 2, c_l, 0.0, 0.0, s_l]), np.zeros(3), 0.0
+            box_xyyaw = np.array([box[0], box[1], yaw_from_quat(box[3:7])])
+            e_pos = math.hypot(box[0] - args.goal[0], box[1] - args.goal[1])
+            e_yaw = box_yaw_error(box_xyyaw[2], args.goal[2], args.box)
             true_yaw = yaw_from_quat(robot[3:7])
-            if ctrl.mode != POLICY or t_push is None:  # the odometry starts where the robot is when pushing starts
+            if (ctrl.mode != POLICY or t_push is None) and tag_rx is None:  # the odometry starts where pushing starts
                 odom.set_pose(robot[:2], true_yaw)
             box_est, e_pos_est, e_yaw_est = box_xyyaw, e_pos, e_yaw
-            if args.odom:
+            if tag_rx is not None:
+                robot_xy, robot_yaw, vel_b = est_xy, est_yaw, est_vel
+                seq, tag_age, dets = tag_rx.get()  # box_tag_meas is kept until the next policy step uses it
+                if seq != last_tag_seq and tag_age < 0.3:  # a new camera frame
+                    last_tag_seq = seq
+                    c_e, s_e = math.cos(est_yaw), math.sin(est_yaw)
+                    for tg in dets:
+                        if tg.err_px > args.max_tag_err:
+                            continue
+                        if tg.id == TG.HOME_TAG and t_push is None:
+                            # before pushing: robot pose in the goal frame from the HOME tag (position and yaw)
+                            hx, hy, hyaw = TG.box_pose(tg, quat_s, **tilt)
+                            yaw0 = args.home_tag[2] - hyaw
+                            c0, s0 = math.cos(yaw0), math.sin(yaw0)
+                            odom.set_pose((args.home_tag[0] - c0 * hx + s0 * hy, args.home_tag[1] - s0 * hx - c0 * hy), yaw0)
+                            home_seen += 1
+                            est_xy, est_yaw = odom.xy.copy(), odom.yaw
+                            c_e, s_e = math.cos(est_yaw), math.sin(est_yaw)
+                        elif tg.id == box_tag:
+                            bx, by, byaw = TG.box_pose(tg, quat_s, **tilt)
+                            box_tag_meas = np.array([est_xy[0] + c_e * bx - s_e * by, est_xy[1] + s_e * bx + c_e * by, est_yaw + byaw])
+                            box_seen += 1
+                        elif tg.id == TG.GOAL_TAG and t_push is not None:
+                            # the GOAL tag sits at a known place in the goal frame: pull the odometry toward it (close
+                            # sightings only: far floor tags are seen edge-on and their pose is poor; reject outliers)
+                            p_t = TG.tag_in_yaw_frame(tg, quat_s, **tilt)[0]
+                            c_g, s_g = math.cos(args.goal[2]), math.sin(args.goal[2])
+                            tag_xy = (args.goal[0] - s_g * TAG_OFFSET, args.goal[1] + c_g * TAG_OFFSET)
+                            fix = np.array((tag_xy[0] - c_e * p_t[0] + s_e * p_t[1], tag_xy[1] - s_e * p_t[0] - c_e * p_t[1]))
+                            if math.hypot(p_t[0], p_t[1]) < 1.5 and np.linalg.norm(fix - odom.xy) < 0.25:
+                                odom.correct_xy(fix, args.goal_tag_gain)
+                                goal_seen += 1
+                if push.last_seen is not None:
+                    e_pos_est = math.hypot(push.last_seen[0] - args.goal[0], push.last_seen[1] - args.goal[1])
+                    e_yaw_est = box_yaw_error(push.last_seen[2], args.goal[2], args.box)
+            elif args.odom:
                 robot_xy, robot_yaw, vel_b = est_xy, est_yaw, est_vel
                 # as on the robot: the box is measured relative to the robot and placed with the estimated pose
                 rx, ry = to_yaw_frame(box[:2], robot[:2], true_yaw)
@@ -152,7 +212,8 @@ def main():
                     print("[RUN] pushing", flush=True)
                 if t_push is not None and t_done is None:
                     if e_pos_est < C.GOAL_POS_TOL and abs(e_yaw_est) < C.GOAL_YAW_TOL:
-                        result = f"success in {now - t_push:.1f} s (true error {100 * e_pos:.1f} cm, {math.degrees(e_yaw):+.1f} deg)"
+                        label = "true error" if mocap is not None else "estimated error"
+                        result = f"success in {now - t_push:.1f} s ({label} {100 * e_pos:.1f} cm, {math.degrees(e_yaw):+.1f} deg)"
                         t_done = now
                         finish, box_at_goal = FinishSequence(ctrl.command[3:], robot_xy), box_xyyaw.copy()
                     elif now - t_push > args.timeout:
@@ -161,6 +222,29 @@ def main():
                     elif age > args.max_mocap_age:
                         result = f"mocap lost ({1000 * age:.0f} ms)"
                         t_done = now
+                    elif tag_rx is not None and tag_rx.get()[1] > 1.0:
+                        result = "camera lost (no tag packets for 1 s)"
+                        t_done = now
+                    elif tag_rx is not None and push.last_seen is None and box_tag_meas is None:
+                        if now - t_push > 10.0:
+                            result = f"box tag {box_tag} never seen"
+                            t_done = now
+                    elif k % round(C.PUSH_DT / C.POLICY_DT) == 0 and tag_rx is not None:
+                        _, _, _, _, gyro, quat = ctrl._read()
+                        # covered: the tag is lost while the box is at the head (out of the bottom of the image or hidden by
+                        # the head), as the training camera model's covered box: it then travels with the head
+                        ref = box_tag_meas if box_tag_meas is not None else push.last_seen
+                        bx_r, by_r = to_yaw_frame(ref[:2], robot_xy, robot_yaw)
+                        covered = box_tag_meas is None and 0.0 < bx_r < C.CAM_X + 0.12 + 0.5 * max(args.box[:2]) and abs(by_r) < 0.3
+                        obs = push.observation(robot_xy, robot_yaw, box_tag_meas, covered and box_tag_meas is None,
+                                               vel_b, gyro, projected_gravity(quat))
+                        seen, box_tag_meas = box_tag_meas is not None, None
+                        ctrl.set_command(push(obs))
+                        log.append(dict(t=now - t_push, obs=obs, raw=push.last_action.copy(), cmd=ctrl.command.copy(),
+                                        robot=robot, box=box, e_pos=e_pos, e_yaw=e_yaw, odom_xy=est_xy, odom_yaw=est_yaw,
+                                        odom_vel=est_vel, true_vel=quat_rotate_inverse(robot[3:7], vel_w), stance=odom.n_stance,
+                                        box_est=push.last_seen.copy(), seen=seen, covered=covered,
+                                        goal_seen=goal_seen))
                     elif k % round(C.PUSH_DT / C.POLICY_DT) == 0:
                         _, _, _, _, gyro, quat = ctrl._read()
                         # simulated perception: true box pose through the training camera model
@@ -192,6 +276,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if tag_rx is not None:
+            result += f"; box tag seen {box_seen} times, GOAL tag {goal_seen}, HOME tag {home_seen}"
         print(f"[RESULT] {result}", flush=True)
         ctrl.finish()
         if args.log:
