@@ -404,3 +404,19 @@ class Go2PushPostureFlatEnvCfg(Go2PushWideFlatEnvCfg):
         self.sim.physics.newton_mjwarp.solver_cfg.njmax = 170
         self.rewards.low_posture = None
         self.rewards.posture_for_box = RewTerm(func=mdp.posture_for_box, weight=-200.0, params={"head_x": HEAD_FRONT_X})
+
+
+@configclass
+class Go2PushNoSpinFlatEnvCfg(Go2PushPostureFlatEnvCfg):
+    """Stage 3j: no needless turning of the box.
+
+    3h and 3i turned every box by about half a turn clockwise, also when it started aligned (MuJoCo: 146-204 deg
+    for the 52x31 box whatever the goal side, friction or mass); success came when position and yaw happened to
+    match, always at +7 to +8 deg. Each step the box yaw error grows is now penalized, and 25% of the episodes
+    start with the box within 10 deg of the goal yaw. Continued from 3i (same observations and actions).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.events.reset_box_and_goal.params["aligned_frac"] = 0.25
+        self.rewards.yaw_regress = RewTerm(func=mdp.box_yaw_regress, weight=-3.0)

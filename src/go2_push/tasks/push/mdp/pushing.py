@@ -427,6 +427,28 @@ class box_yaw_progress(ManagerTermBase):
         return r
 
 
+class box_yaw_regress(ManagerTermBase):
+    """Increase of the box-goal yaw error per second [rad/s] (with the box symmetry), zero when it decreases.
+
+    Stage 3j: up to 3i the policy turned every box by about half a turn in the same direction, also a box that
+    started aligned; the yaw progress term alone pays the way back. Use with a negative weight.
+    """
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.prev = box_yaw_error(env).abs().clone()
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.prev[ids] = box_yaw_error(self._env).abs()[ids]
+
+    def __call__(self, env, clip: float = 2.0):
+        e = box_yaw_error(env).abs()
+        r = ((e - self.prev) / env.step_dt).clamp(0.0, clip)
+        self.prev = e.clone()
+        return r
+
+
 def goal_yaw_curriculum(
     env: ManagerBasedRLEnv,
     env_ids,

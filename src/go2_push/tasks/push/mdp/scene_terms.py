@@ -108,6 +108,8 @@ def reset_box_and_goal(
     goal_distance: tuple[float, float],
     goal_bearing: tuple[float, float],
     goal_yaw_offset: tuple[float, float] = (-math.pi, math.pi),
+    aligned_frac: float = 0.0,
+    aligned_range: float = math.radians(10.0),
     command_name: str = "box_goal",
     robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     box_cfg: SceneEntityCfg = SceneEntityCfg("box"),
@@ -118,7 +120,9 @@ def reset_box_and_goal(
     frame); with probability ``rel_out_of_view`` the bearing is anywhere in [-pi, pi] so the
     policy must turn to find it. The goal is ``goal_distance`` beyond the box, with
     ``goal_bearing`` measured from the robot-to-box direction. The goal yaw is the box-to-goal
-    direction plus ``goal_yaw_offset`` (a small offset means "arrive aligned with the push").
+    direction plus ``goal_yaw_offset`` (a small offset means "arrive aligned with the push"). In a fraction
+    ``aligned_frac`` of the episodes the goal yaw is instead the box yaw within ``aligned_range``, so the box
+    starts (nearly) aligned and only has to be translated.
     """
     robot, box = env.scene[robot_cfg.name], env.scene[box_cfg.name]
     dev = env.device
@@ -135,7 +139,8 @@ def reset_box_and_goal(
     box_xy = root[:, :2] + d.unsqueeze(1) * torch.stack([torch.cos(ang), torch.sin(ang)], dim=1)
     half_h = 0.5 * box_sizes(env, sizes)[env_ids, 2]
     pos = torch.cat([box_xy, (env.scene.env_origins[env_ids, 2] + half_h + 0.002).unsqueeze(1)], dim=1)
-    quat = math_utils.quat_from_euler_xyz(torch.zeros(n, device=dev), torch.zeros(n, device=dev), u((-math.pi, math.pi)))
+    box_yaw = u((-math.pi, math.pi))
+    quat = math_utils.quat_from_euler_xyz(torch.zeros(n, device=dev), torch.zeros(n, device=dev), box_yaw)
     box.write_root_pose_to_sim_index(root_pose=torch.cat([pos, quat], dim=1), env_ids=env_ids)
     box.write_root_velocity_to_sim_index(root_velocity=torch.zeros(n, 6, device=dev), env_ids=env_ids)
 
@@ -145,7 +150,11 @@ def reset_box_and_goal(
     term = env.command_manager.get_term(command_name)
     term.goal_w[env_ids, :2] = goal_xy
     term.goal_w[env_ids, 2] = env.scene.env_origins[env_ids, 2] + 0.01
-    term.goal_yaw[env_ids] = g_ang + u(goal_yaw_offset)
+    goal_yaw = g_ang + u(goal_yaw_offset)
+    if aligned_frac > 0.0:
+        aligned = torch.rand(n, device=dev) < aligned_frac
+        goal_yaw = torch.where(aligned, box_yaw + u((-aligned_range, aligned_range)), goal_yaw)
+    term.goal_yaw[env_ids] = goal_yaw
 
 
 # -- observations ----------------------------------------------------------------------------------

@@ -26,6 +26,7 @@ parser.add_argument("--num_envs", type=int, default=540)
 parser.add_argument("--yaw_threshold_deg", type=float, default=None, help="Also require the goal yaw (stage 3b).")
 parser.add_argument("--pos_threshold", type=float, default=None, help="Goal position tolerance [m] (with --yaw_threshold_deg).")
 parser.add_argument("--max_vy", type=float, default=None, help="Limit the lateral speed the policy can command [m/s].")
+parser.add_argument("--aligned_frac", type=float, default=None, help="Fraction of episodes with the box starting aligned (3j).")
 parser.add_argument("--video", type=str, default=None)
 parser.add_argument("--out", type=str, default=None)
 add_launcher_args(parser)
@@ -59,6 +60,8 @@ def main():
         if args_cli.pos_threshold is not None:
             env_cfg.terminations.success.params["pos_threshold"] = args_cli.pos_threshold
         ev["goal_yaw_offset"] = (-math.pi, math.pi)
+    if args_cli.aligned_frac is not None:
+        ev["aligned_frac"] = args_cli.aligned_frac
     if args_cli.video:
         from isaaclab_visualizers.newton.newton_visualizer_cfg import NewtonGLVisualizerCfg
 
@@ -78,6 +81,9 @@ def main():
         sizes = base.command_manager.get_term("box_goal").box_size
         mass = box.data.body_mass.torch.reshape(n, -1)[:, 0].clone()
         start_dist = box_goal_distance(base).clone()
+        start_yaw = box_yaw_error(base).abs().clone()  # yaw the box needs, with its symmetry
+        box_yaw = lambda: math_utils.euler_xyz_from_quat(box.data.root_quat_w.torch)[2]  # noqa: E731
+        prev_yaw, turn = box_yaw().clone(), torch.zeros(n, device=dev)  # total box rotation until the end
 
         done = torch.zeros(n, dtype=torch.bool, device=dev)
         res = {k: torch.zeros(n, device=dev) for k in ["success", "fell", "tipped", "time", "final_dist", "final_yaw", "body"]}
@@ -109,6 +115,10 @@ def main():
                     actions = actions.clone()
                     actions[:, 1] = actions[:, 1].clamp(-args_cli.max_vy / 0.3, args_cli.max_vy / 0.3)
                 obs, _, dones, _ = env.step(actions)
+                yaw_now = box_yaw()
+                d_yaw = (yaw_now - prev_yaw + math.pi) % (2 * math.pi) - math.pi
+                turn += d_yaw.abs() * ~done * ~dones.bool()  # a reset moves the box: not a turn
+                prev_yaw = yaw_now.clone()
                 body = box_body_contact(base) > 0
                 fb = base.scene["box_contact_body"].data.force_matrix_w.torch[:, 0].norm(dim=-1) > 1.0
                 part_steps = (fb & ~done.unsqueeze(1)).sum(0) + (0 if part_steps is None else part_steps)
@@ -148,6 +158,7 @@ def main():
         out = args_cli.out or os.path.join(os.path.dirname(os.path.abspath(args_cli.checkpoint)), "eval_push.json")
         res["covered_frac"] = covered_steps / (res["time"] / base.step_dt).clamp_min(1.0)
         res["resights"] = resights
+        res["start_yaw"], res["turn"] = start_yaw, turn
         rows = [{"size": sizes[i].tolist(), "mass": float(mass[i]), "start_dist": float(start_dist[i]),
                  **{k: float(v[i]) for k, v in res.items()}} for i in range(n)]
         with open(out, "w") as f:
@@ -160,7 +171,8 @@ def main():
                     f"time {res['time'][ss].mean():4.1f} s | box speed {speed:.2f} m/s | "
                     f"falls {100 * res['fell'][sel].mean():.1f}% | tipped {100 * res['tipped'][sel].mean():.1f}% | "
                     f"body contact {100 * res['body'][sel].mean():.1f}% | camera covered {100 * res['covered_frac'][sel].mean():.0f}% "
-                    f"| looks again {res['resights'][sel].mean():.1f}")
+                    f"| looks again {res['resights'][sel].mean():.1f} | box turned {math.degrees(res['turn'][ss].mean()):.0f} deg "
+                    f"(needed {math.degrees(res['start_yaw'][ss].mean()):.0f})")
 
         print(line(torch.ones_like(s), "all"))
         for k, name in ((2, "height"), (1, "width"), (0, "depth")):
@@ -182,6 +194,7 @@ def main():
                 print(line((mass >= lo) & (mass < hi), f"mass {lo:.1f}-{hi:.1f} kg"))
         far = start_dist > 2.0
         print(line(far, "goal > 2 m"))
+        print(line(start_yaw < math.radians(15.0), "starts aligned"))
         fails = ~s & ~(res["fell"] > 0) & ~(res["tipped"] > 0)
         print(f"[EVAL] other failures (time out): {100 * fails.float().mean():.1f}%, their final box-goal distance "
               f"{res['final_dist'][fails].mean() if fails.any() else float('nan'):.2f} m")
