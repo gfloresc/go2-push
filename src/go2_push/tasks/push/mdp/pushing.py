@@ -67,6 +67,14 @@ class perceived_box_pose(ManagerTermBase):
     Top view (``top_view_margin`` set): a close box whose top face is at least that far below the
     camera (camera at ``(camera_x, 0, camera_z)`` in the base frame) does not cover it, and is
     measured from a tag on its top with ``top_noise_scale`` times the noise.
+
+    Real camera (``cam_tilt`` set, stage 3k): the box is seen only when its lid tag would be read by the RealSense
+    RGB camera on the cage: the four corners of a ``2 * tag_half`` tag at the lid centre project inside the image
+    (``tan_half_h`` x ``tan_half_v``, camera at ``(camera_x, cam_y, camera_z)`` pitched down by ``cam_tilt`` plus a
+    per-env offset within +-``cam_tilt_spread``), none falls where the head hides the image (``head_uv``: u range
+    and v above which, in normalized image coordinates), the lid faces the camera and the tag is within
+    ``max_tag_dist``. This replaces the horizontal field of view and the top view; a box at the head that is not
+    seen is covered (blind contact).
     """
 
     def __init__(self, cfg, env: ManagerBasedEnv):
@@ -82,7 +90,10 @@ class perceived_box_pose(ManagerTermBase):
         # deterministic spread over the envs, identical for every instance of the term
         frac = torch.remainder(torch.arange(n, device=dev, dtype=torch.float32) * 0.6180339887, 1.0)
         self.blind_dist = lo + (hi - lo) * frac
+        # per-env camera tilt offset (calibration error), another deterministic spread
+        self.tilt_frac = 2.0 * torch.remainder(torch.arange(n, device=dev, dtype=torch.float32) * 0.7548776662, 1.0) - 1.0
         env.box_camera_occluded = torch.zeros(n, device=dev)
+        env.box_time_since_seen = self.time_since_seen.clone()
 
     def reset(self, env_ids=None):
         ids = slice(None) if env_ids is None else env_ids
@@ -105,6 +116,14 @@ class perceived_box_pose(ManagerTermBase):
         camera_z: float = 0.02,
         top_view_margin: float | None = None,
         top_noise_scale: float = 1.5,
+        cam_tilt: float | None = None,
+        cam_tilt_spread: float = math.radians(3.0),
+        cam_y: float = 0.03,
+        tan_half_h: float = 0.696,
+        tan_half_v: float = 0.391,
+        head_uv: tuple[float, float, float] = (0.04, 0.40, 0.24),
+        tag_half: float = 0.06,
+        max_tag_dist: float = 1.7,
         sizes: tuple | None = None,
         box_cfg: SceneEntityCfg = SceneEntityCfg("box"),
     ) -> torch.Tensor:
@@ -114,6 +133,10 @@ class perceived_box_pose(ManagerTermBase):
         rel = math_utils.quat_apply_inverse(yaw_q, box.data.root_pos_w.torch - pos)
         dist = rel[:, :2].norm(dim=1)
         visible = (rel[:, 0] > 0.0) & (torch.atan2(rel[:, 1], rel[:, 0]).abs() < half_fov) & (dist < max_range)
+        real_cam = cam_tilt is not None
+        if real_cam:
+            visible = self._tag_in_image(env, box, sizes, camera_x, cam_y, camera_z, cam_tilt + cam_tilt_spread * self.tilt_frac,
+                                         tan_half_h, tan_half_v, head_uv, tag_half, max_tag_dist)
         blind = blind_dist_range is not None
         if blind:
             # distance from the camera (head face) to the box footprint, in the box frame
@@ -124,7 +147,9 @@ class perceived_box_pose(ManagerTermBase):
             p = torch.stack([c * cx + s_ * cy, -s_ * cx + c * cy], dim=1).abs() - half
             cam_dist = p.clamp_min(0.0).norm(dim=1)
             covered = (cam_dist < self.blind_dist) & (rel[:, 0] > camera_x)
-            if top_view_margin is not None:
+            if real_cam:
+                covered &= ~visible  # at the head and its tag not read
+            elif top_view_margin is not None:
                 robot = env.scene["robot"]
                 cam_b = torch.tensor([[camera_x, 0.0, camera_z]], device=env.device).expand(env.num_envs, 3)
                 cam_z = (robot.data.root_pos_w.torch + math_utils.quat_apply(robot.data.root_quat_w.torch, cam_b))[:, 2]
@@ -137,7 +162,7 @@ class perceived_box_pose(ManagerTermBase):
         meas = true_w.clone()
         meas[:, :2] += pos_noise * torch.randn_like(meas[:, :2])
         meas[:, 2] += yaw_noise * torch.randn_like(meas[:, 2])
-        if blind and top_view_margin is not None:
+        if blind and top_view_margin is not None and not real_cam:
             extra = (top_noise_scale - 1.0) * top_view.float()
             meas[:, :2] += extra.unsqueeze(1) * pos_noise * torch.randn_like(meas[:, :2])
             meas[:, 2] += extra * yaw_noise * torch.randn_like(meas[:, 2])
@@ -167,6 +192,7 @@ class perceived_box_pose(ManagerTermBase):
         drift = drift_per_s * math.sqrt(dt) * torch.randn_like(self.last_seen_w[:, :2])
         self.last_seen_w[:, :2] += drift * (~visible & ~self.attached).unsqueeze(1)
         self.time_since_seen = torch.where(visible, torch.zeros_like(dist), (self.time_since_seen + dt).clamp(max=max_unseen_time))
+        env.box_time_since_seen = self.time_since_seen  # for box_at_goal(seen_within=...)
         # express in the robot yaw frame
         p = torch.cat([self.last_seen_w[:, :2], torch.zeros_like(dist).unsqueeze(1)], dim=1)
         rel_m = math_utils.quat_apply_inverse(yaw_q, p - torch.cat([pos[:, :2], torch.zeros_like(dist).unsqueeze(1)], dim=1))
@@ -175,6 +201,37 @@ class perceived_box_pose(ManagerTermBase):
             [rel_m[:, 0], rel_m[:, 1], torch.cos(dyaw), torch.sin(dyaw), visible.float(), self.time_since_seen / max_unseen_time],
             dim=1,
         )
+
+
+    @staticmethod
+    def _tag_in_image(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half, max_dist):
+        """Whether the RealSense reads the lid tag: per env, ``tilt`` [rad] is a tensor."""
+        robot = env.scene["robot"]
+        n = env.num_envs
+        size = box_sizes(env, sizes)
+        yaw_b = _yaw(box.data.root_quat_w.torch)
+        ex = torch.stack([torch.cos(yaw_b), torch.sin(yaw_b), torch.zeros_like(yaw_b)], dim=1)
+        ey = torch.stack([-torch.sin(yaw_b), torch.cos(yaw_b), torch.zeros_like(yaw_b)], dim=1)
+        top = box.data.root_pos_w.torch.clone()
+        top[:, 2] += 0.5 * size[:, 2]
+        signs = torch.tensor([[1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0]], device=env.device)
+        corners = top.unsqueeze(1) + tag_half * (signs[None, :, :1] * ex.unsqueeze(1) + signs[None, :, 1:] * ey.unsqueeze(1))
+        q = robot.data.root_quat_w.torch.unsqueeze(1).expand(n, 4, 4).reshape(-1, 4)
+        p_b = math_utils.quat_apply_inverse(q, (corners - robot.data.root_pos_w.torch.unsqueeze(1)).reshape(-1, 3)).reshape(n, 4, 3)
+        p_b = p_b - torch.tensor([cam_x, cam_y, cam_z], device=env.device)
+        # body -> optical for a camera pitched down by tilt: R_bc = [[0, -s, c], [-1, 0, 0], [0, -c, -s]], p_c = R_bc^T p_b
+        c, s_ = torch.cos(tilt).unsqueeze(1), torch.sin(tilt).unsqueeze(1)
+        x_c = -p_b[..., 1]
+        y_c = -s_ * p_b[..., 0] - c * p_b[..., 2]
+        z_c = c * p_b[..., 0] - s_ * p_b[..., 2]
+        u, v = x_c / z_c.clamp_min(1e-3), y_c / z_c.clamp_min(1e-3)
+        in_img = (z_c > 0.05) & (u.abs() < tan_h) & (v.abs() < tan_v)
+        under_head = (u > head_uv[0]) & (u < head_uv[1]) & (v > head_uv[2])
+        cam_w = robot.data.root_pos_w.torch + math_utils.quat_apply(
+            robot.data.root_quat_w.torch, torch.tensor([[cam_x, cam_y, cam_z]], device=env.device).expand(n, 3))
+        faces = cam_w[:, 2] > top[:, 2] + 0.02
+        near = (top - cam_w).norm(dim=1) < max_dist
+        return (in_img & ~under_head).all(dim=1) & faces & near
 
 
 def box_camera_occluded(env: ManagerBasedEnv) -> torch.Tensor:
@@ -293,11 +350,19 @@ def box_tipped(env, min_up_z: float = 0.7, box_cfg=SceneEntityCfg("box")) -> tor
     return up[:, 2].abs() < min_up_z
 
 
-def box_at_goal(env, pos_threshold: float, yaw_threshold: float | None = None, command_name: str = "box_goal"):
-    """Success: box within ``pos_threshold`` of the goal (and within ``yaw_threshold`` if given)."""
+def box_at_goal(
+    env, pos_threshold: float, yaw_threshold: float | None = None, seen_within: float | None = None, command_name: str = "box_goal"
+):
+    """Success: box within ``pos_threshold`` of the goal (and within ``yaw_threshold`` if given).
+
+    ``seen_within`` [s] (stage 3l): the camera must also have read the box within that time, as the real robot can only
+    declare success on a fresh reading of the lid tag (``env.box_time_since_seen``, set by :class:`perceived_box_pose`).
+    """
     ok = box_goal_distance(env, command_name) < pos_threshold
     if yaw_threshold is not None:
         ok &= box_yaw_error(env, command_name).abs() < yaw_threshold
+    if seen_within is not None and hasattr(env, "box_time_since_seen"):
+        ok &= env.box_time_since_seen <= seen_within + 1e-6
     return ok
 
 

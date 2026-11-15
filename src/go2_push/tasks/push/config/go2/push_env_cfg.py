@@ -420,3 +420,38 @@ class Go2PushNoSpinFlatEnvCfg(Go2PushPostureFlatEnvCfg):
         super().__post_init__()
         self.events.reset_box_and_goal.params["aligned_frac"] = 0.25
         self.rewards.yaw_regress = RewTerm(func=mdp.box_yaw_regress, weight=-3.0)
+
+
+@configclass
+class Go2PushRealCamFlatEnvCfg(Go2PushNoSpinFlatEnvCfg):
+    """Stage 3k: the box is seen only as the RealSense would read its lid tag.
+
+    The camera-in-the-loop MuJoCo test (deploy/sim/mujoco_sim.py --tags) showed that while pushing the lid tag leaves
+    the bottom of the 69 x 42 deg image and the head hides it: 3i saw the box 10-21% of the time and timed out. The
+    training camera had no vertical field of view. Now the tag corners must project inside the real image (tilt
+    32.2 deg +- 3 deg per env, head region excluded, up to 1.7 m), and a box at the head that is not seen travels with
+    it (covered). Continued from 3j (same observations and actions).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        for group in (self.observations.policy, self.observations.critic):
+            group.box.params.update(cam_tilt=math.radians(32.2), top_view_margin=None)
+
+
+@configclass
+class Go2PushSeeDoneFlatEnvCfg(Go2PushRealCamFlatEnvCfg):
+    """Stage 3l: success only on a fresh reading of the lid tag, and more weight on the final box yaw.
+
+    3k with push-and-look in MuJoCo (deploy/run_push.py --tags): the looks measure the box well, but the policy does not
+    straighten it afterwards (final true errors 4.5-6.4 cm with +15 to +33 deg); it learned to finish blind, where the
+    real robot cannot tell that it has finished. The episode now succeeds only if the camera read the box within the
+    last 0.2 s, and the yaw reward near the goal reaches farther (0.35 m) with three times the weight. Continued from 3k
+    (same observations and actions).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.terminations.success.params["seen_within"] = 0.2
+        self.rewards.yaw_near_goal.weight = 3.0
+        self.rewards.yaw_near_goal.params["near"] = 0.35

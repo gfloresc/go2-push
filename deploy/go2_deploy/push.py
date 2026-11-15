@@ -31,10 +31,11 @@ def box_yaw_error(box_yaw, goal_yaw, size):
     return (wrap(box_yaw - goal_yaw) + period / 2) % period - period / 2
 
 
-def camera_model(robot_xy, robot_yaw, cam_z, box_xyz, box_yaw, size):
+def camera_model(robot_xy, robot_yaw, cam_z, box_xyz, box_yaw, size, top_view=True):
     """Training's camera (``perceived_box_pose``, stage 3h): ``(visible, covered)`` for a known box pose.
 
-    Used to simulate the perception in sim2sim; on the robot the detector says what is visible.
+    Used to simulate the perception in sim2sim; on the robot the detector says what is visible. ``top_view=False``:
+    the 3k camera, where a box at the head is covered unless its tag is read (``covered and not detected``).
     """
     bx, by = to_yaw_frame(box_xyz[:2], robot_xy, robot_yaw)
     in_view = bx > 0.0 and abs(math.atan2(by, bx)) < C.CAM_HALF_FOV and math.hypot(bx, by) < C.CAM_RANGE
@@ -45,8 +46,8 @@ def camera_model(robot_xy, robot_yaw, cam_z, box_xyz, box_yaw, size):
     px = abs(c * cx + s * cy) - 0.5 * size[0]
     py = abs(-s * cx + c * cy) - 0.5 * size[1]
     near = math.hypot(max(px, 0.0), max(py, 0.0)) < C.CAM_BLIND_DIST and bx > C.CAM_X
-    top_view = near and cam_z - (box_xyz[2] + 0.5 * size[2]) > C.CAM_TOP_MARGIN
-    covered = near and not top_view
+    seen_from_top = top_view and near and cam_z - (box_xyz[2] + 0.5 * size[2]) > C.CAM_TOP_MARGIN
+    covered = near and not seen_from_top
     return in_view and not covered, covered
 
 

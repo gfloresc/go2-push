@@ -72,9 +72,16 @@ def main():
     p.add_argument("--home_tag", type=float, nargs=3, default=(1.2, -0.5, 0.0), metavar=("X", "Y", "YAW"),
                    help="HOME floor tag in the goal frame (yaw of its caption side); sets the odometry before pushing")
     p.add_argument("--cam_tilt", type=float, default=None, help="RealSense tilt [deg] (default go2_deploy.tags.CAM_TILT)")
+    p.add_argument("--max_looks", type=int, default=2, help="push-and-look: at most this many back-offs to see the box again")
+    p.add_argument("--look_near", type=float, default=0.25, help="first look when the box is believed this close to the goal [m]")
+    p.add_argument("--look_blind", type=float, default=1.0, help="... and has not been seen for this long [s]")
+    p.add_argument("--pos_tol", type=float, default=None, help="goal position tolerance [m] (default go2_deploy.config.GOAL_POS_TOL)")
+    p.add_argument("--yaw_tol", type=float, default=None, help="goal yaw tolerance [deg]; 180 = position only (default config)")
     p.add_argument("--remote", action="store_true")
     p.add_argument("--log", type=str, default=None)
     args = p.parse_args()
+    POS_TOL = C.GOAL_POS_TOL if args.pos_tol is None else args.pos_tol
+    YAW_TOL = C.GOAL_YAW_TOL if args.yaw_tol is None else math.radians(args.yaw_tol)
     if args.sim:
         ChannelFactoryInitialize(1, "lo")
     else:
@@ -110,7 +117,9 @@ def main():
     odom = LegOdometry()
     finish, tag_seen = None, 0
     last_tag_seq, box_seen, goal_seen, home_seen = 0, 0, 0, 0
+    t_box_seen, looks, look = None, 0, None  # push-and-look: last box sighting, back-offs done, the one in progress
     box_tag_meas = None  # (x, y, yaw) of the box in the odometry frame from this step's detection
+    tag_meas_last = None  # the latest detection of the box tag, for the success check
     try:
         while True:
             now = time.monotonic()
@@ -174,6 +183,10 @@ def main():
                             bx, by, byaw = TG.box_pose(tg, quat_s, **tilt)
                             box_tag_meas = np.array([est_xy[0] + c_e * bx - s_e * by, est_xy[1] + s_e * bx + c_e * by, est_yaw + byaw])
                             box_seen += 1
+                            t_box_seen = now
+                            tag_meas_last = box_tag_meas.copy()
+                            if look is not None and np.linalg.norm(est_xy - look["xy0"]) > 0.1:
+                                look["meas"].append(box_tag_meas.copy())
                         elif tg.id == TG.GOAL_TAG and t_push is not None:
                             # the GOAL tag sits at a known place in the goal frame: pull the odometry toward it (close
                             # sightings only: far floor tags are seen edge-on and their pose is poor; reject outliers)
@@ -210,8 +223,44 @@ def main():
                 if t_push is None and now - t_policy > 1.0:  # settle on the nominal posture first
                     t_push = now
                     print("[RUN] pushing", flush=True)
+                est_done = e_pos_est < POS_TOL and abs(e_yaw_est) < YAW_TOL
+                if tag_rx is not None and t_push is not None and t_done is None and push.last_seen is not None:
+                    # push and look: a blind estimate is checked by backing off until the lid tag is read again, once
+                    # when the box is believed close to the goal and once when it is believed there (--max_looks)
+                    blind_for = now - t_box_seen if t_box_seen is not None else 1e9
+                    if look is None and looks < args.max_looks and (
+                            (est_done and blind_for > 0.3)
+                            or (looks == 0 and args.max_looks > 1 and e_pos_est < args.look_near and blind_for > args.look_blind)):
+                        look = {"t0": now, "xy0": est_xy.copy(), "meas": [], "why": "at goal" if est_done else "near goal"}
+                        looks += 1
+                        print(f"[RUN] look {looks} ({look['why']}, blind {blind_for:.1f} s)", flush=True)
+                    if look is not None:
+                        if len(look["meas"]) >= 3 or now - look["t0"] > 4.0:
+                            if look["meas"]:
+                                m = np.array(look["meas"])
+                                yaw0 = m[0, 2]
+                                yaw_m = yaw0 + float(np.mean([(a - yaw0 + math.pi) % (2 * math.pi) - math.pi for a in m[:, 2]]))
+                                push.last_seen = np.array([m[:, 0].mean(), m[:, 1].mean(), yaw_m])
+                                push.attached, push.time_since_seen = False, 0.0
+                                e_pos_est = math.hypot(push.last_seen[0] - args.goal[0], push.last_seen[1] - args.goal[1])
+                                e_yaw_est = box_yaw_error(push.last_seen[2], args.goal[2], args.box)
+                                est_done = e_pos_est < POS_TOL and abs(e_yaw_est) < YAW_TOL
+                            print(f"[RUN] look {looks} done: {len(look['meas'])} readings, estimate {100 * e_pos_est:.1f} cm "
+                                  f"{math.degrees(e_yaw_est):+.1f} deg -> {'goal' if est_done else 'push again'}", flush=True)
+                            look = None
+                            if est_done:  # confirmed: the success check below ends the push
+                                t_box_seen = now
+                        else:
+                            ctrl.set_command([-0.3, 0.0, 0.0, C.NOMINAL_HEIGHT, 0.0])  # stand up (camera higher) and back off
+                    # success only on a fresh reading of the lid tag, judged on that reading itself: the estimate may
+                    # still be a covered box carried with the head (it turns with the robot while the box stays put)
+                    fresh = t_box_seen is not None and now - t_box_seen <= 0.3 and tag_meas_last is not None
+                    if fresh:
+                        tag_done = (math.hypot(tag_meas_last[0] - args.goal[0], tag_meas_last[1] - args.goal[1]) < POS_TOL
+                                    and abs(box_yaw_error(tag_meas_last[2], args.goal[2], args.box)) < YAW_TOL)
+                    est_done = look is None and fresh and tag_done
                 if t_push is not None and t_done is None:
-                    if e_pos_est < C.GOAL_POS_TOL and abs(e_yaw_est) < C.GOAL_YAW_TOL:
+                    if est_done if tag_rx is not None else (e_pos_est < POS_TOL and abs(e_yaw_est) < YAW_TOL):
                         label = "true error" if mocap is not None else "estimated error"
                         result = f"success in {now - t_push:.1f} s ({label} {100 * e_pos:.1f} cm, {math.degrees(e_yaw):+.1f} deg)"
                         t_done = now
@@ -225,17 +274,19 @@ def main():
                     elif tag_rx is not None and tag_rx.get()[1] > 1.0:
                         result = "camera lost (no tag packets for 1 s)"
                         t_done = now
+                    elif look is not None:
+                        pass  # backing off to look: the policy waits
                     elif tag_rx is not None and push.last_seen is None and box_tag_meas is None:
                         if now - t_push > 10.0:
                             result = f"box tag {box_tag} never seen"
                             t_done = now
                     elif k % round(C.PUSH_DT / C.POLICY_DT) == 0 and tag_rx is not None:
                         _, _, _, _, gyro, quat = ctrl._read()
-                        # covered: the tag is lost while the box is at the head (out of the bottom of the image or hidden by
-                        # the head), as the training camera model's covered box: it then travels with the head
+                        # covered as in training (3k): the box is at the head and its tag was not read
                         ref = box_tag_meas if box_tag_meas is not None else push.last_seen
-                        bx_r, by_r = to_yaw_frame(ref[:2], robot_xy, robot_yaw)
-                        covered = box_tag_meas is None and 0.0 < bx_r < C.CAM_X + 0.12 + 0.5 * max(args.box[:2]) and abs(by_r) < 0.3
+                        _, near = camera_model(robot_xy, robot_yaw, 0.0, np.array([ref[0], ref[1], args.box[2] / 2]), ref[2],
+                                               args.box, top_view=False)
+                        covered = near and box_tag_meas is None
                         obs = push.observation(robot_xy, robot_yaw, box_tag_meas, covered and box_tag_meas is None,
                                                vel_b, gyro, projected_gravity(quat))
                         seen, box_tag_meas = box_tag_meas is not None, None
@@ -277,7 +328,7 @@ def main():
         pass
     finally:
         if tag_rx is not None:
-            result += f"; box tag seen {box_seen} times, GOAL tag {goal_seen}, HOME tag {home_seen}"
+            result += f"; box tag seen {box_seen} times, GOAL tag {goal_seen}, HOME tag {home_seen}, looks {looks}"
         print(f"[RESULT] {result}", flush=True)
         ctrl.finish()
         if args.log:

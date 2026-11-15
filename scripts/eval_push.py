@@ -24,6 +24,7 @@ parser.add_argument("--task", type=str, default="Go2Push-Push-Flat-v0")
 parser.add_argument("--checkpoint", type=str, required=True)
 parser.add_argument("--num_envs", type=int, default=540)
 parser.add_argument("--yaw_threshold_deg", type=float, default=None, help="Also require the goal yaw (stage 3b).")
+parser.add_argument("--seen_within", type=float, default=None, help="Success only if the box was seen within this time [s] (stage 3l); <0 disables it.")
 parser.add_argument("--pos_threshold", type=float, default=None, help="Goal position tolerance [m] (with --yaw_threshold_deg).")
 parser.add_argument("--max_vy", type=float, default=None, help="Limit the lateral speed the policy can command [m/s].")
 parser.add_argument("--aligned_frac", type=float, default=None, help="Fraction of episodes with the box starting aligned (3j).")
@@ -59,6 +60,8 @@ def main():
         env_cfg.terminations.success.params["yaw_threshold"] = math.radians(args_cli.yaw_threshold_deg)
         if args_cli.pos_threshold is not None:
             env_cfg.terminations.success.params["pos_threshold"] = args_cli.pos_threshold
+    if args_cli.seen_within is not None:
+        env_cfg.terminations.success.params["seen_within"] = None if args_cli.seen_within < 0 else args_cli.seen_within
         ev["goal_yaw_offset"] = (-math.pi, math.pi)
     if args_cli.aligned_frac is not None:
         ev["aligned_frac"] = args_cli.aligned_frac
