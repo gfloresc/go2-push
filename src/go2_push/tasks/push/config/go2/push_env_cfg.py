@@ -455,3 +455,33 @@ class Go2PushSeeDoneFlatEnvCfg(Go2PushRealCamFlatEnvCfg):
         self.terminations.success.params["seen_within"] = 0.2
         self.rewards.yaw_near_goal.weight = 3.0
         self.rewards.yaw_near_goal.params["near"] = 0.35
+
+
+@configclass
+class Go2PushCornerTagsFlatEnvCfg(Go2PushSeeDoneFlatEnvCfg):
+    """Stage 3m: four 8 cm lid tags, one per corner, instead of one 12 cm tag at the centre.
+
+    While pushing, the head hides the centre tag and the covered box turns under the head unseen (MuJoCo: up to 40 deg),
+    so 3k and 3l could not straighten it. With a tag in each lid corner (deploy/go2_deploy/tags.py ``lid_tags``) one of
+    the far corners stays in view 73-77% of that time (9-19% before). The 8 cm tags are read up to ~1.4 m (MuJoCo
+    render + detector), so the range drops from 1.7 to 1.5 m. Continued from 3l (same observations and actions).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        for group in (self.observations.policy, self.observations.critic):
+            group.box.params.update(tag_half=0.04, tag_inset=0.052, max_tag_dist=1.5)
+
+
+@configclass
+class Go2PushNoBackFlatEnvCfg(Go2PushCornerTagsFlatEnvCfg):
+    """Stage 3n: fewer back-offs to look at the box.
+
+    3m straightens the box (MuJoCo, 8 deg: 5 of 6 vs 2 of 6 for 3l) but still backs off 2-29 times per push, which makes
+    small boxes slow (up to 45 s). Backing up faster than 0.05 m/s now costs 2 per m/s (the time cost is 1 per second).
+    Continued from 3m (same observations and actions).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.rewards.backward = RewTerm(func=mdp.backward_speed, weight=-2.0)

@@ -72,6 +72,7 @@ def main():
     p.add_argument("--home_tag", type=float, nargs=3, default=(1.2, -0.5, 0.0), metavar=("X", "Y", "YAW"),
                    help="HOME floor tag in the goal frame (yaw of its caption side); sets the odometry before pushing")
     p.add_argument("--cam_tilt", type=float, default=None, help="RealSense tilt [deg] (default go2_deploy.tags.CAM_TILT)")
+    p.add_argument("--lid", choices=("center", "corners"), default="center", help="lid tags (go2_deploy.tags.lid_tags)")
     p.add_argument("--max_looks", type=int, default=2, help="push-and-look: at most this many back-offs to see the box again")
     p.add_argument("--look_near", type=float, default=0.25, help="first look when the box is believed this close to the goal [m]")
     p.add_argument("--look_blind", type=float, default=1.0, help="... and has not been seen for this long [s]")
@@ -95,8 +96,9 @@ def main():
     use_mocap = args.sim or args.tags is None  # with tags on the robot there is no ground truth
     mocap = MocapReceiver(args.mocap_port) if use_mocap else None
     tag_rx = TagReceiver(args.tags) if args.tags is not None else None
-    box_tag = next((i for i, sz in TG.BOX_TAGS.items() if np.allclose(sz, args.box)), None)
-    if tag_rx is not None and box_tag is None:
+    box_tags = TG.lid_tags(args.box, args.lid)  # {tag id: its centre (x, y) in the box frame}
+    box_tag = sorted(box_tags) if box_tags else None
+    if tag_rx is not None and box_tags is None:
         sys.exit(f"no tag is assigned to a {args.box} box (go2_deploy/tags.py BOX_TAGS)")
     tilt = {} if args.cam_tilt is None else {"tilt": math.radians(args.cam_tilt)}
     push = PushPolicy(args.push_policy, args.box, args.goal)
@@ -167,6 +169,7 @@ def main():
                 if seq != last_tag_seq and tag_age < 0.3:  # a new camera frame
                     last_tag_seq = seq
                     c_e, s_e = math.cos(est_yaw), math.sin(est_yaw)
+                    frame_meas = []  # box poses from the lid tags read in this frame
                     for tg in dets:
                         if tg.err_px > args.max_tag_err:
                             continue
@@ -179,14 +182,9 @@ def main():
                             home_seen += 1
                             est_xy, est_yaw = odom.xy.copy(), odom.yaw
                             c_e, s_e = math.cos(est_yaw), math.sin(est_yaw)
-                        elif tg.id == box_tag:
-                            bx, by, byaw = TG.box_pose(tg, quat_s, **tilt)
-                            box_tag_meas = np.array([est_xy[0] + c_e * bx - s_e * by, est_xy[1] + s_e * bx + c_e * by, est_yaw + byaw])
-                            box_seen += 1
-                            t_box_seen = now
-                            tag_meas_last = box_tag_meas.copy()
-                            if look is not None and np.linalg.norm(est_xy - look["xy0"]) > 0.1:
-                                look["meas"].append(box_tag_meas.copy())
+                        elif tg.id in box_tags:
+                            bx, by, byaw = TG.box_pose(tg, quat_s, offset=box_tags[tg.id], **tilt)
+                            frame_meas.append((est_xy[0] + c_e * bx - s_e * by, est_xy[1] + s_e * bx + c_e * by, est_yaw + byaw))
                         elif tg.id == TG.GOAL_TAG and t_push is not None:
                             # the GOAL tag sits at a known place in the goal frame: pull the odometry toward it (close
                             # sightings only: far floor tags are seen edge-on and their pose is poor; reject outliers)
@@ -197,6 +195,16 @@ def main():
                             if math.hypot(p_t[0], p_t[1]) < 1.5 and np.linalg.norm(fix - odom.xy) < 0.25:
                                 odom.correct_xy(fix, args.goal_tag_gain)
                                 goal_seen += 1
+                    if frame_meas:
+                        m = np.array(frame_meas)
+                        yaw0 = m[0, 2]
+                        box_tag_meas = np.array([m[:, 0].mean(), m[:, 1].mean(),
+                                                 yaw0 + float(np.mean([(a - yaw0 + math.pi) % (2 * math.pi) - math.pi for a in m[:, 2]]))])
+                        box_seen += 1
+                        t_box_seen = now
+                        tag_meas_last = box_tag_meas.copy()
+                        if look is not None and np.linalg.norm(est_xy - look["xy0"]) > 0.1:
+                            look["meas"].append(box_tag_meas.copy())
                 if push.last_seen is not None:
                     e_pos_est = math.hypot(push.last_seen[0] - args.goal[0], push.last_seen[1] - args.goal[1])
                     e_yaw_est = box_yaw_error(push.last_seen[2], args.goal[2], args.box)

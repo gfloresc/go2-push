@@ -81,9 +81,10 @@ def tag_texture(i, side, path):
     ys, xs = np.where(img < 128)
     x0, x1, y0 = xs.min(), xs.max() + 1, ys.min()
     sq = cv2.resize(img[y0:y0 + (x1 - x0), x0:x1], (480, 480), interpolation=cv2.INTER_NEAREST)
-    pad = round(480 * 0.02 / side)
+    margin = 0.02 if side > 0.1 else 0.01  # white margin as cut: 2 cm, 1 cm for the 8 cm corner tags
+    pad = round(480 * margin / side)
     cv2.imwrite(path, cv2.cvtColor(cv2.copyMakeBorder(sq, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255), cv2.COLOR_GRAY2BGR))
-    return side / 2 + 0.02
+    return side / 2 + margin
 
 
 def tag_assets(ids):
@@ -109,19 +110,19 @@ def tag_geom(i, half, x, y, z, yaw_deg):
 class Sim:
     def __init__(self, args):
         extra, assets = "", ""
-        box_tag = None
+        lid_tags = None
         if args.tags is not None:
-            from go2_deploy.tags import BOX_TAGS
+            from go2_deploy.tags import lid_tags as _lid_tags
 
-            box_tag = next((i for i, sz in BOX_TAGS.items() if args.box and np.allclose(sz, args.box[:3])), None)
-            ids = sorted({*(t[0] for t in args.floor_tag), *([box_tag] if box_tag is not None else [])})
+            lid_tags = _lid_tags(args.box[:3], args.lid) if args.box else None
+            ids = sorted({*(t[0] for t in args.floor_tag), *(lid_tags or {})})
             assets, half = tag_assets([int(i) for i in ids])
             for i, x, y, yaw in args.floor_tag:
                 extra += tag_geom(int(i), half[int(i)], x, y, 0.0006, yaw) + "\n    "
         if args.box:
             dx, dy, dz, m = args.box
             gx, gy, gyaw = args.goal
-            lid = tag_geom(box_tag, half[box_tag], 0, 0, dz / 2 + 0.0006, 0.0) if box_tag is not None else ""
+            lid = "\n      ".join(tag_geom(i, half[i], ox, oy, dz / 2 + 0.0006, 0.0) for i, (ox, oy) in (lid_tags or {}).items())
             extra += BOX.format(x=args.box_xy[0], y=args.box_xy[1], yaw=args.box_yaw, z=dz / 2 + 0.002, hx=dx / 2, hy=dy / 2,
                                 hz=dz / 2, m=m, mu=args.box_friction, gx=gx, gy=gy, gyaw=gyaw, lid=lid)
         path = os.path.join(GO2_DIR, "_deploy_scene.xml")
@@ -263,6 +264,7 @@ def main():
     p.add_argument("--box", type=float, nargs=4, default=None, metavar=("DX", "DY", "DZ", "MASS"))
     p.add_argument("--box_xy", type=float, nargs=2, default=(0.8, 0.0))
     p.add_argument("--box_yaw", type=float, default=0.0)
+    p.add_argument("--lid", choices=("center", "corners"), default="center", help="lid tags (go2_deploy.tags.lid_tags)")
     p.add_argument("--box_friction", type=float, default=0.5)
     p.add_argument("--goal", type=float, nargs=3, default=(2.5, 0.5, 0.0), metavar=("X", "Y", "YAW"))
     p.add_argument("--splayed", action="store_true", help="start lying with the legs splayed (real robot after release)")

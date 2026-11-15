@@ -16,8 +16,35 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-TAG_SIZE = {0: 0.12, 1: 0.12, 2: 0.15, 3: 0.15}  # black square side [m]
-BOX_TAGS = {0: (0.52, 0.31, 0.21), 1: (0.23, 0.23, 0.09)}  # tag id -> box size
+TAG_SIZE = {0: 0.12, 1: 0.12, 2: 0.15, 3: 0.15, 4: 0.12, 5: 0.12, 6: 0.12}  # black square side [m]
+BOX_TAGS = {0: (0.52, 0.31, 0.21), 1: (0.23, 0.23, 0.09),  # tag id -> box size
+            4: (0.30, 0.20, 0.12), 5: (0.40, 0.30, 0.15), 6: (0.35, 0.25, 0.25)}  # 4-6: test boxes for the MuJoCo sim
+
+# Corner lid tags (stage 3m): four 8 cm tags per lid, one per corner, their centres CORNER_INSET in from both lid edges
+# (1 cm white margin, 2 mm to the edge), all laid like the centre tag (caption away from the robot). The head hides a
+# centre tag while pushing; one of the far corners stays in view (MuJoCo logs: 73-77% of the covered time vs 9-19%).
+# Tag ids base + 0..3 at box-frame corners (+x +y), (+x -y), (-x +y), (-x -y); x = push direction, y = left.
+CORNER_TAG, CORNER_INSET = 0.08, 0.052
+CORNER_BASE = {0: 20, 1: 10, 4: 30, 5: 40, 6: 50}  # centre tag id of the box -> first corner tag id
+TAG_SIZE.update({b + k: CORNER_TAG for b in CORNER_BASE.values() for k in range(4)})
+
+
+def lid_tags(size, layout="center"):
+    """{tag id: (x, y) of its centre in the box frame} for a box of ``size``; None if the box has no tags.
+
+    ``layout`` "center": the 12 cm tag at the lid centre. "corners": the four corner tags, plus the centre tag when it
+    fits between them (the 52 x 31 box).
+    """
+    centre = next((i for i, sz in BOX_TAGS.items() if np.allclose(sz, size[:3])), None)
+    if centre is None:
+        return None
+    if layout == "center":
+        return {centre: (0.0, 0.0)}
+    ox, oy = max(size[0] / 2 - CORNER_INSET, 0.0), max(size[1] / 2 - CORNER_INSET, 0.0)
+    out = {CORNER_BASE[centre] + k: (sx * ox, sy * oy) for k, (sx, sy) in enumerate(((1, 1), (1, -1), (-1, 1), (-1, -1)))}
+    if ox - CORNER_TAG / 2 - 0.01 > TAG_SIZE[centre] / 2 + 0.02:  # the centre sheet fits between the corner sheets
+        out[centre] = (0.0, 0.0)
+    return out
 HOME_TAG, GOAL_TAG = 2, 3
 GOAL_TAG_OFFSET = 0.60  # goal centre to the right of the GOAL tag [m]
 
@@ -113,9 +140,11 @@ def planar(p, x_axis, y_axis):
     return float(p[0]), float(p[1]), math.atan2(y_axis[1], y_axis[0])
 
 
-def box_pose(tag, imu_quat_wxyz, **kw):
-    """Box (x, y, yaw) in the yaw frame from the tag on its lid (the lid centre is above the box centre)."""
-    return planar(*tag_in_yaw_frame(tag, imu_quat_wxyz, **kw))
+def box_pose(tag, imu_quat_wxyz, offset=(0.0, 0.0), **kw):
+    """Box (x, y, yaw) in the yaw frame from a tag on its lid, its centre at ``offset`` (x, y) in the box frame."""
+    x, y, yaw = planar(*tag_in_yaw_frame(tag, imu_quat_wxyz, **kw))
+    c, s = math.cos(yaw), math.sin(yaw)
+    return x - c * offset[0] + s * offset[1], y - s * offset[0] - c * offset[1], yaw
 
 
 def goal_pose(tag, imu_quat_wxyz, **kw):

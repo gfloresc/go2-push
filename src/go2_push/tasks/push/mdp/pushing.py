@@ -124,6 +124,7 @@ class perceived_box_pose(ManagerTermBase):
         head_uv: tuple[float, float, float] = (0.04, 0.40, 0.24),
         tag_half: float = 0.06,
         max_tag_dist: float = 1.7,
+        tag_inset: float | None = None,
         sizes: tuple | None = None,
         box_cfg: SceneEntityCfg = SceneEntityCfg("box"),
     ) -> torch.Tensor:
@@ -136,7 +137,7 @@ class perceived_box_pose(ManagerTermBase):
         real_cam = cam_tilt is not None
         if real_cam:
             visible = self._tag_in_image(env, box, sizes, camera_x, cam_y, camera_z, cam_tilt + cam_tilt_spread * self.tilt_frac,
-                                         tan_half_h, tan_half_v, head_uv, tag_half, max_tag_dist)
+                                         tan_half_h, tan_half_v, head_uv, tag_half, max_tag_dist, tag_inset)
         blind = blind_dist_range is not None
         if blind:
             # distance from the camera (head face) to the box footprint, in the box frame
@@ -204,8 +205,26 @@ class perceived_box_pose(ManagerTermBase):
 
 
     @staticmethod
-    def _tag_in_image(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half, max_dist):
-        """Whether the RealSense reads the lid tag: per env, ``tilt`` [rad] is a tensor."""
+    def _tag_in_image(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half, max_dist, inset=None):
+        """Whether the RealSense reads a lid tag: per env, ``tilt`` [rad] is a tensor.
+
+        ``inset`` None: one tag at the lid centre. Otherwise (stage 3m) four tags, one per lid corner, their centres
+        ``inset`` [m] in from both lid edges (at the centre for lids too small for them); any one read is enough.
+        """
+        if inset is not None:
+            half = 0.5 * box_sizes(env, sizes)[:, :2]
+            off = (half - inset).clamp_min(0.0)
+            seen = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+            for sx, sy in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)):
+                seen |= perceived_box_pose._one_tag(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv,
+                                                    tag_half, max_dist, (sx * off[:, 0], sy * off[:, 1]))
+            return seen
+        return perceived_box_pose._one_tag(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half,
+                                           max_dist, None)
+
+    @staticmethod
+    def _one_tag(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half, max_dist, offset):
+        """One lid tag read: its centre at ``offset`` (x, y tensors in the box frame, None = lid centre)."""
         robot = env.scene["robot"]
         n = env.num_envs
         size = box_sizes(env, sizes)
@@ -214,6 +233,8 @@ class perceived_box_pose(ManagerTermBase):
         ey = torch.stack([-torch.sin(yaw_b), torch.cos(yaw_b), torch.zeros_like(yaw_b)], dim=1)
         top = box.data.root_pos_w.torch.clone()
         top[:, 2] += 0.5 * size[:, 2]
+        if offset is not None:
+            top = top + offset[0].unsqueeze(1) * ex + offset[1].unsqueeze(1) * ey
         signs = torch.tensor([[1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0]], device=env.device)
         corners = top.unsqueeze(1) + tag_half * (signs[None, :, :1] * ex.unsqueeze(1) + signs[None, :, 1:] * ey.unsqueeze(1))
         q = robot.data.root_quat_w.torch.unsqueeze(1).expand(n, 4, 4).reshape(-1, 4)
@@ -453,6 +474,13 @@ def posture_for_box(
     z_goal = (contact_ratio * env.command_manager.get_term(command_name).box_size[:, 2]).clamp(z_min, z_max)
     away = ((head_box_distance(env, head_x, command_name) - near) / (far - near)).clamp(0.0, 1.0)
     return away * (torch.square(h - h_normal) + torch.square(lever)) + (1.0 - away) * torch.square(z_head - z_goal)
+
+
+def backward_speed(env, free: float = 0.05, robot_cfg=SceneEntityCfg("robot")) -> torch.Tensor:
+    """Backward speed of the base beyond ``free`` [m/s] (stage 3n: the policy backed off 10-30 times per push to look at a
+    box it had lost under the head). Use with a negative weight."""
+    vx = env.scene[robot_cfg.name].data.root_lin_vel_b.torch[:, 0]
+    return (-vx - free).clamp_min(0.0)
 
 
 def box_tilt_cost(env, free_deg: float = 5.0, box_cfg=SceneEntityCfg("box")) -> torch.Tensor:

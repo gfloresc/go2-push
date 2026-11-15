@@ -20,6 +20,7 @@ from .scene_terms import (  # noqa: F401
 from .pushing import (  # noqa: F401
     BOX_BODY_PARTS,
     BOX_PUSH_PARTS,
+    backward_speed,
     box_at_goal,
     head_box_distance,
     posture_for_box,
