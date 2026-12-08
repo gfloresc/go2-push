@@ -26,6 +26,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--out", default="videos/paper/go2_push_draft.mp4")
 parser.add_argument("--isaac", default="videos/paper/isaac_3n_plain.mp4")
 parser.add_argument("--mujoco", default="logs/3n/linea/recta.mp4")
+parser.add_argument("--narration", default="videos/paper/narration", help="WAVs from paper_narration.py.")
 parser.add_argument("--preview", action="store_true", help="Only write a still of each section.")
 args = parser.parse_args()
 
@@ -389,42 +390,175 @@ TABLE = [("1", "1.00, +0.05", "8.0", "9", "5"), ("2", "0.64, +0.39", "8.1", "8",
          ("5", "1.01, −0.12", "8.7", "8", "“good”"), ("6", "1.06, +0.03", "7.6", "8", "–"), ("7 (untethered)", "0.93, +0.05", "15.0", "7.5", "–")]
 
 
+LOGO_DIRS = ("videos/paper/logos", "medidas/logos")
+AUTHORS = [("Gerardo Flores", "1,2"), ("Abraham Rodríguez-Mata", "2")]
+AFFIL = ["\u00b9 RAPTOR Lab, Texas A&M International University, Laredo, TX, USA",
+         "\u00b2 Tecnológico Nacional de México / Instituto Tecnológico de Chihuahua, Mexico"]
+
+
+def authors_line(d, y, size):
+    """Author names with superscript affiliation numbers, centred."""
+    f, fs, sep = font(size), font(round(size * 0.58)), "      "
+    parts = [(n, sup) for n, sup in AUTHORS]
+    total = sum(d.textlength(n, font=f) + d.textlength(sup, font=fs) for n, sup in parts) + d.textlength(sep, font=f) * (len(parts) - 1)
+    x = (W - total) / 2
+    for i, (n, sup) in enumerate(parts):
+        d.text((x, y), n, font=f, fill=INK)
+        x += d.textlength(n, font=f)
+        d.text((x + 2, y - size * 0.12), sup, font=fs, fill=INK)
+        x += d.textlength(sup, font=fs) + (d.textlength(sep, font=f) if i < len(parts) - 1 else 0)
+
+
+def logo(name):
+    for d in LOGO_DIRS:
+        for ext in (".png", ".jpg"):
+            f = os.path.join(d, name + ext)
+            if os.path.exists(f):
+                return Image.open(f).convert("RGBA")
+    return None
+
+
+def logo_row(im, y, h=120):
+    """RAPTOR Lab, TAMIU and ITCH logos centred at height y (a text mark when a file is missing)."""
+    d = ImageDraw.Draw(im)
+    items = []
+    for name, txt in (("raptor", "RAPTOR Lab"), ("tamiu", "TAMIU"), ("itch", "IT Chihuahua")):
+        lg = logo(name)
+        if lg is not None:
+            items.append(lg.resize((round(lg.width * h / lg.height), h), Image.LANCZOS))
+        else:
+            f = font(44, True)
+            tw = round(d.textlength(txt, font=f))
+            mark = Image.new("RGBA", (tw + 48, h), (0, 0, 0, 0))
+            md = ImageDraw.Draw(mark)
+            md.rounded_rectangle([0, 0, tw + 47, h - 1], radius=14, outline=INK2, width=2)
+            md.text((24, (h - 52) / 2), txt, font=f, fill=INK)
+            items.append(mark)
+    gap, pad = 80, 28
+    total = sum(i.width for i in items) + gap * (len(items) - 1)
+    x = (W - total) // 2
+    d.rounded_rectangle([x - 2 * pad, y - pad, x + total + 2 * pad, y + h + pad], radius=18, fill=(255, 255, 255))
+    for it in items:
+        im.paste(it, (x, y), it)
+        x += it.width + gap
+
+
+def intro_card():
+    im = canvas()
+    d = ImageDraw.Draw(im)
+    ctext(d, 230, "Pushing Boxes with the Head", font(76, True))
+    ctext(d, 335, "Hierarchical reinforcement learning on a quadruped, from simulation to the real robot", F_M, INK2)
+    authors_line(d, 450, 40)
+    for i, ln in enumerate(AFFIL):
+        ctext(d, 515 + 38 * i, ln, F_S, INK2)
+    logo_row(im, 650)
+    ctext(d, 850, "Draft · December 2026 · work in progress", F_S, INK3)
+    return im
+
+
+def end_card():
+    im = canvas()
+    d = ImageDraw.Draw(im)
+    ctext(d, 150, "Next", font(60, True))
+    for i, ln in enumerate(["Goals anywhere in the room, independent of the start pose",
+                            "Obstacles (curriculum) · bigger boxes · goals given in natural language",
+                            "RL proposes, a barrier-Lyapunov controller keeps the box in front of the head"]):
+        ctext(d, 245 + 46 * i, ln, F_S, INK2)
+    authors_line(d, 500, 34)
+    logo_row(im, 590, h=110)
+    ctext(d, 790, "github.com/gfloresc/go2-push", font(34), LBLUE)
+    ctext(d, 870, "Thanks for watching", font(46, True))
+    return im
+
+
+class Narration:
+    """Places the cue WAVs (scripts/paper_narration.py) on the timeline; a cue waits for the previous one."""
+
+    def __init__(self, folder, wr):
+        self.folder, self.wr, self.busy, self.clips = folder, wr, 0.0, []
+        f = os.path.join(folder, "durations.json")
+        self.dur = json.load(open(f)) if os.path.exists(f) else {}
+
+    def __call__(self, key, delay=0.3):
+        if key not in self.dur:
+            return 0.0
+        t = max(self.wr.n / FPS + delay, self.busy + 0.4)
+        print(f"[PAPER] cue {key:10s} asked at {self.wr.n / FPS:6.1f} s, plays {t:6.1f}-{t + self.dur[key]:6.1f} s")
+        self.clips.append((t, key))
+        self.busy = t + self.dur[key]
+        return self.dur[key]
+
+    def hold_until_done(self, im, pad=1.0):
+        extra = self.busy + pad - self.wr.n / FPS
+        if extra > 0:
+            self.wr.add(im, extra)
+
+    def track(self, n_frames):
+        import wave
+
+        sr = 24000
+        out = np.zeros(int(n_frames / FPS * sr) + sr, dtype=np.float32)
+        for t, key in self.clips:
+            with wave.open(os.path.join(self.folder, key + ".wav")) as w:
+                a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+            i = int(t * sr)
+            out[i:i + len(a)] += a[: len(out) - i]
+        return sr, out
+
+
+def mux(video, sr, audio, out):
+    import subprocess
+    import wave
+
+    import imageio_ffmpeg
+
+    wav = os.path.splitext(out)[0] + "_audio.wav"
+    peak = max(1e-6, float(np.abs(audio).max()))
+    pcm = (np.clip(audio * (0.89 / peak), -1, 1) * 32767).astype(np.int16)
+    with wave.open(wav, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-y", "-i", video, "-i", wav, "-map", "0:v", "-map",
+                    "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", out], check=True)
+    os.remove(wav)
+
+
 def main():
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     runs = [load_run(dict(r)) for r in RUNS]
-    intro = title_card([("Pushing Boxes with the Head", font(72, True), INK),
-                        ("Hierarchical reinforcement learning on a quadruped, from simulation to the real robot", F_M, INK2)],
-                       ["Unitree Go2 · Isaac Lab · MuJoCo sim-to-sim · onboard Jetson",
-                        "Gerardo Flores · RAPTOR Lab, Texas A&M International University",
-                        "Draft · December 2026 · work in progress"])
+    intro = intro_card()
     method = method_card()
     if args.preview:
         base = os.path.splitext(args.out)[0]
         intro.save(base + "_intro.png")
-        method.save(base + "_method.png")
-        results_card(TABLE).save(base + "_results.png")
-        for r in runs:
-            src = next(f for t, f in video_frames(r["video"]) if t >= r["T_PUSH"] + 6.0)
-            real_frame(r, src, r["T_PUSH"] + 6.0, 1, 0, 0).save(base + f"_real{r['trial']}.png")
-            src = next(f for t, f in video_frames(r["video"]) if t >= r["T_PUSH"] + r["t_succ"] + 1.0)
-            real_frame(r, src, r["T_PUSH"] + r["t_succ"] + 1.0, 1, 0, 0).save(base + f"_real{r['trial']}_end.png")
+        end_card().save(base + "_end.png")
         print("[PAPER] preview stills written")
         return
 
-    wr = Writer(args.out)
-    wr.add(intro, 4.0)
+    silent = os.path.splitext(args.out)[0] + "_silent.mp4"
+    wr = Writer(silent)
+    say = Narration(args.narration, wr)
+    say("intro", 0.6)
+    wr.add(intro, 1.0)
+    say.hold_until_done(intro, 1.2)
     wr.fade(intro, method)
-    wr.add(method, 9.0)
+    say("method")
+    wr.add(method, 2.0)
+    say.hold_until_done(method, 1.0)
 
     # 1. Isaac Lab
     sec = section_card("1", "Training in simulation", "Isaac Lab · thousands of parallel robots · boxes of many sizes and masses")
     wr.fade(method, sec)
+    say("isaac", 0.5)
     wr.add(sec, 2.5)
+    last = sec
     if os.path.exists(args.isaac):
         meta = json.load(open(os.path.splitext(args.isaac)[0] + ".json"))
         eps = meta["episodes"]
         rd = imageio.get_reader(args.isaac)
-        last, acc = None, 0.0
+        acc, said_end = 0.0, False
         keep = [eps[j] for j in ISAAC_EPS if j < len(eps)]
         for i, f in enumerate(rd):
             ep = next((e for e in keep if e["start"] <= i < e["end"]), None)
@@ -435,17 +569,23 @@ def main():
             bottom = None
             if ep["t_goal"] is not None and i >= ep["end"] - 2 * meta["fps"]:
                 bottom = f"At the goal in {ep['t_goal']:.1f} s (±10 cm, ±8°), then backs off"
+            # "backs off" is said when an episode reaches its goal after the first cue is over
+            if not said_end and ep["t_goal"] is not None and wr.n / FPS > say.busy and \
+                    i >= ep["start"] + ep["t_goal"] * meta["fps"] - 3:
+                say("isaac_end", 0.0)
+                said_end = True
             last = sim_frame(Image.fromarray(f), "Simulation · Isaac Lab", "Push policy 3n (the one deployed on the robot)",
                              "Goal with position and heading; perception through the simulated camera field of view", top, bottom,
                              f"{ISAAC_SPEED:g}×")
             acc += FPS / meta["fps"] / ISAAC_SPEED
             wr.add(last, frames=int(acc))
             acc -= int(acc)
+        say.hold_until_done(last, 0.5)
     # 2. MuJoCo
     sec2 = section_card("2", "Sim-to-sim check", "MuJoCo · simulated RealSense images and the real AprilTag detector")
-    wr.fade(last if last is not None else sec, sec2)
+    wr.fade(last, sec2)
+    say("mujoco", 0.5)
     wr.add(sec2, 2.5)
-    last = None
     for ts, f, sp in resample(args.mujoco, [(0.0, 24.0, 1.0)]):
         last = sim_frame(f, "Sim-to-sim · MuJoCo", "Same task as the real test: box 23 × 23 × 9 cm, goal 2 m ahead",
                          "Deployment code of the robot (ONNX policies, 50 Hz control loop) running against MuJoCo physics",
@@ -454,7 +594,9 @@ def main():
     # 3. real
     sec3 = section_card("3", "Real robot", "Unitree Go2 EDU · policies on the onboard Jetson · no fine-tuning")
     wr.fade(last, sec3)
+    say("real", 0.3)
     wr.add(sec3, 2.5)
+    say.hold_until_done(sec3, -2.0)
     for r in runs:
         tp0 = r["T_PUSH"] + r["rel"]["STAND"]
         t_end = r["T_PUSH"] + r["rel"]["LIE"] + 5.0
@@ -464,26 +606,36 @@ def main():
             sched += [(r["T_PUSH"] - 1.5, t_end, 1.0)]
         else:
             sched += [(tp0 + 3.0, t_end, 1.0)]
-        first = True
+        first, said_mid = True, False
         for ts, f, sp in resample(r["video"], sched):
             fr = real_frame(r, f, ts, sp, 0, 0)
             if first:
                 wr.fade(last, fr, 0.4)
+                say(f"run{r['trial']}", 0.2)
                 first = False
+            if not said_mid and ts - r["T_PUSH"] > 1.5:
+                say(f"run{r['trial']}_mid", 0.0)
+                said_mid = True
             wr.add(fr)
             last = fr
         wr.add(last, 1.0)
     res = results_card(TABLE)
     wr.fade(last, res)
+    say("results", 0.5)
     wr.add(res, 9.0)
-    end = title_card([("Next", font(60, True), INK)],
-                     ["Goal from a sign seen by the front camera (arbitrary goals, any start pose)",
-                      "Obstacles (curriculum) · bigger boxes · formal evaluation with motion capture",
-                      "RL proposes, a barrier-Lyapunov controller keeps the box in front of the head"])
+    say.hold_until_done(res, 1.5)
+    end = end_card()
     wr.fade(res, end)
+    say("end", 0.4)
     wr.add(end, 5.0)
+    say.hold_until_done(end, 2.0)
     wr.w.close()
-    print(f"[PAPER] {args.out}: {wr.n} frames, {wr.n / FPS:.1f} s")
+    if say.clips:
+        mux(silent, *say.track(wr.n), args.out)
+        os.remove(silent)
+    else:
+        os.replace(silent, args.out)
+    print(f"[PAPER] {args.out}: {wr.n} frames, {wr.n / FPS:.1f} s, {len(say.clips)} narration cues")
 
 
 if __name__ == "__main__":

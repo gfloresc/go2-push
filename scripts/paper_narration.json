@@ -1,0 +1,17 @@
+{
+ "voice": "am_michael",
+ "speed": 1.0,
+ "cues": {
+  "intro": "Pushing boxes with the head. A quadruped learns to move objects with hierarchical reinforcement learning, from simulation to the real robot.",
+  "method": "A push policy, running at ten hertz, commands body velocity, height and pitch to a frozen locomotion policy at fifty hertz. It only observes what the robot can measure: the box pose, from AprilTags seen by a RealSense camera, and the robot pose, from LiDAR odometry.",
+  "isaac": "Both policies are trained in Isaac Lab, with randomized box sizes, masses and friction, and a simulated camera field of view. Here, the deployed policy pushes boxes of different sizes to a goal with position and heading.",
+  "isaac_end": "Once the box is at the goal, the robot backs off and leaves it in place.",
+  "mujoco": "Before going to hardware, the same deployment code runs against MuJoCo physics, with rendered camera images and the AprilTag detector used on the robot.",
+  "real": "On the real Go2, both policies run on the onboard Jetson, with no fine-tuning.",
+  "run6": "The goal is two meters ahead of the start pose. The panel on the right is drawn from the robot logs: the LiDAR path, the box estimate, and the goal.",
+  "run6_mid": "While the box is under the head, the camera cannot see it, so the policy relies on its last estimate. Near the goal, the robot backs off to read the tag again.",
+  "run7": "In this trial the robot is untethered, with all computation onboard.",
+  "results": "In seven consecutive trials with LiDAR odometry, the robot reached the goal every time, in seven to fifteen seconds. Most of the remaining error comes from placing the robot at its start pose.",
+  "end": "Next, goals anywhere in the room, independent of the start pose; then obstacles, and goals given in natural language. Thanks for watching."
+ }
+}
