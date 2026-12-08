@@ -38,7 +38,7 @@ from go2_deploy.mocap import MocapReceiver
 from go2_deploy.odometry import LegOdometry, quat_to_matrix
 from go2_deploy import tags as TG
 from go2_deploy.push import FinishSequence, PushPolicy, box_yaw_error, camera_model, to_yaw_frame, yaw_from_quat
-from go2_deploy.lio_link import LioReceiver
+from go2_deploy.lio_link import LioReceiver, map_goal_to_frame
 from go2_deploy.tag_link import TagReceiver
 from run_loco import ROOT, release_sport_mode, remote
 
@@ -63,7 +63,12 @@ def main():
     p.add_argument("--odom", action="store_true", help="robot pose and velocity from leg odometry instead of mocap (the box still comes from mocap)")
     p.add_argument("--tag_correct", action="store_true", help="with --odom: correct the drift with a simulated floor tag beside the goal")
     p.add_argument("--box", type=float, nargs=3, required=True, metavar=("DX", "DY", "DZ"), help="box size [m]")
-    p.add_argument("--goal", type=float, nargs=3, required=True, metavar=("X", "Y", "YAW"))
+    p.add_argument("--goal", type=float, nargs=3, default=None, metavar=("X", "Y", "YAW"),
+                   help="goal in the frame of the robot when the push starts")
+    p.add_argument("--goal_map", type=float, nargs=3, default=None, metavar=("X", "Y", "YAW"),
+                   help="goal in the room map (needs --lio and the bridge started with ROOM_MAP): the robot relocalizes "
+                        "when the policy starts, so it can start anywhere")
+    p.add_argument("--min_reloc_score", type=float, default=0.6, help="refuse to push below this map match score")
     p.add_argument("--mocap_port", type=int, default=9870)
     p.add_argument("--timeout", type=float, default=50.0, help="episode length used in training [s]")
     p.add_argument("--max_mocap_age", type=float, default=0.2)
@@ -115,7 +120,13 @@ def main():
     if tag_rx is not None and box_tags is None:
         sys.exit(f"no tag is assigned to a {args.box} box (go2_deploy/tags.py BOX_TAGS)")
     tilt = {} if args.cam_tilt is None else {"tilt": math.radians(args.cam_tilt)}
-    goal = np.array(args.goal, dtype=np.float64)  # moved by the GOAL tag with --goal_from_tag
+    if (args.goal is None) == (args.goal_map is None):
+        sys.exit("give either --goal or --goal_map")
+    if args.goal_map is not None and args.lio is None:
+        sys.exit("--goal_map needs --lio")
+    # moved by the GOAL tag with --goal_from_tag; with --goal_map it is set when the robot relocalizes
+    goal = np.array(args.goal if args.goal is not None else [0.0, 0.0, 0.0], dtype=np.float64)
+    reloc_info = ""
     push = PushPolicy(args.push_policy, args.box, goal)
     push.goal = goal
     ctrl = Go2Controller(args.policy)
@@ -270,8 +281,28 @@ def main():
             else:
                 robot_xy, robot_yaw, vel_b = np.array(robot[:2]), true_yaw, quat_rotate_inverse(robot[3:7], vel_w)
             if ctrl.mode == POLICY:
-                if t_push is None and now - t_policy > 1.0:  # settle on the nominal posture first
+                ready = True
+                if args.goal_map is not None and t_push is None:
+                    # where am I in the room: ask the LiDAR bridge once (it answers in ~1 s, out of this loop)
+                    if not lio_rx.reloc_asked:
+                        lio_rx.request_reloc()
+                        print("[RUN] relocalizing in the room map...", flush=True)
+                    ans = lio_rx.reloc()
+                    ready = ans is not None
+                    if ans is not None and t_done is None and ("error" in ans or ans["score"] < args.min_reloc_score):
+                        result = f"relocalization failed ({ans.get('error', 'score %.2f' % ans.get('score', 0))}): not pushing"
+                        print(f"[RUN] {result}", flush=True)
+                        t_push, t_done = now, now
+                        ready = False
+                if t_push is None and ready and now - t_policy > 1.0:  # settle on the nominal posture first
                     t_push = now
+                    if args.goal_map is not None:
+                        body = lio_rx.body_map_pose(ans)
+                        goal[:] = map_goal_to_frame(np.array(args.goal_map), body)
+                        reloc_info = (f", relocalized at ({body[0]:.2f}, {body[1]:.2f}, {math.degrees(body[2]):.0f} deg) "
+                                      f"score {ans['score']:.2f}, goal in the start frame ({goal[0]:.2f}, {goal[1]:.2f}, "
+                                      f"{math.degrees(goal[2]):.0f} deg)")
+                        print(f"[RUN] room map{reloc_info}", flush=True)
                     if tag_rx is not None and (args.no_home or home_seen == 0):
                         # the goal frame starts where the push starts: forget the walking done while the robot was
                         # carried, turned or put on its mark before A (it had turned the frame by up to 96 deg)
@@ -398,7 +429,7 @@ def main():
             if args.goal_from_tag:
                 result += f", goal ({goal[0]:.2f}, {goal[1]:.2f})"
             if lio_rx is not None:
-                result += f", LiDAR pose {100 * lio_used / max(1, lio_used + lio_lost):.0f}% of steps"
+                result += f", LiDAR pose {100 * lio_used / max(1, lio_used + lio_lost):.0f}% of steps" + reloc_info
         print(f"[RESULT] {result}", flush=True)
         ctrl.finish()
         if args.log:

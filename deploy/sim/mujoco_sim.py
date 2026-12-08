@@ -16,6 +16,8 @@ view with the detections in a corner.
 """
 
 import argparse
+import json
+import math
 import os
 import queue
 import signal
@@ -162,7 +164,8 @@ class Sim:
         if args.joint_frictionloss is not None:
             self.m.dof_frictionloss[6:] = args.joint_frictionloss
         # start lying on the ground, facing +x
-        self.d.qpos[:3], self.d.qpos[3:7] = [0, 0, 0.12], [1, 0, 0, 0]
+        rx, ry, ryaw = args.robot_pose
+        self.d.qpos[:3], self.d.qpos[3:7] = [rx, ry, 0.12], [math.cos(math.radians(ryaw) / 2), 0, 0, math.sin(math.radians(ryaw) / 2)]
         self.jq = [self.m.jnt_qposadr[self.m.actuator_trnid[i, 0]] for i in range(12)]
         self.jv = [self.m.jnt_dofadr[self.m.actuator_trnid[i, 0]] for i in range(12)]
         self.d.qpos[self.jq] = SPLAYED if args.splayed else LYING
@@ -263,6 +266,60 @@ def inset(img, small):
     return img
 
 
+def mat_to_quat_xyzw(R):
+    w = math.sqrt(max(0.0, 1 + R[0, 0] + R[1, 1] + R[2, 2])) / 2
+    x = math.copysign(math.sqrt(max(0.0, 1 + R[0, 0] - R[1, 1] - R[2, 2])) / 2, R[2, 1] - R[1, 2])
+    y = math.copysign(math.sqrt(max(0.0, 1 - R[0, 0] + R[1, 1] - R[2, 2])) / 2, R[0, 2] - R[2, 0])
+    z = math.copysign(math.sqrt(max(0.0, 1 - R[0, 0] - R[1, 1] + R[2, 2])) / 2, R[1, 0] - R[0, 1])
+    return [x, y, z, w]
+
+
+class FakeLio:
+    """FAST-LIO and lio_bridge.py stand-in: the LiDAR pose in the 'LiDAR at start' frame, and relocalization answers
+    with the map <- FAST-LIO world transform of --map_tf (plus --reloc_noise)."""
+
+    def __init__(self, args):
+        from go2_deploy.lio_link import mount_transform
+
+        self.R_bl, self.p_bl = mount_transform()
+        self.args, self.T0 = args, None
+        self.out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.req = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.req.bind(("127.0.0.1", args.lio + 1))
+        self.req.setblocking(False)
+
+    def lidar_world(self, qpos):
+        w, x, y, z = qpos[3:7]
+        R_wb = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        return R_wb @ self.R_bl, R_wb @ self.p_bl + qpos[:3]
+
+    def step(self, qpos, send):
+        R, p = self.lidar_world(qpos)
+        if self.T0 is None:
+            self.T0 = (R, p)
+        R0, p0 = self.T0
+        if send:
+            Rl, pl = R0.T @ R, R0.T @ (p - p0)
+            q = mat_to_quat_xyzw(Rl)
+            self.out.sendto(json.dumps({"t": time.time(), "p": pl.tolist(), "q": q}).encode(),
+                            ("127.0.0.1", self.args.lio))
+        try:
+            _, who = self.req.recvfrom(64)
+        except BlockingIOError:
+            return
+        mx, my, myaw = self.args.map_tf
+        ncm, ndeg = self.args.reloc_noise
+        rng = np.random.default_rng()
+        mx, my = mx + rng.normal(0, ncm / 100), my + rng.normal(0, ncm / 100)
+        a = math.radians(myaw + rng.normal(0, ndeg))
+        R_mW = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1.0]])
+        R_mw, p_mw = R_mW @ R0, R_mW @ p0 + np.array([mx, my, 0.0])  # map <- sim world <- FAST-LIO world
+        self.req.sendto(json.dumps({"R_mw": R_mw.tolist(), "p_mw": p_mw.tolist(), "score": 0.95, "fake": True}).encode(), who)
+        print("[SIM] relocalization answered", flush=True)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--duration", type=float, default=60.0)
@@ -276,6 +333,12 @@ def main():
     p.add_argument("--lid", choices=("center", "corners"), default="center", help="lid tags (go2_deploy.tags.lid_tags)")
     p.add_argument("--box_friction", type=float, default=0.5)
     p.add_argument("--goal", type=float, nargs=3, default=(2.5, 0.5, 0.0), metavar=("X", "Y", "YAW"))
+    p.add_argument("--robot_pose", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("X", "Y", "YAW_DEG"))
+    p.add_argument("--lio", type=int, default=None, metavar="PORT",
+                   help="fake FAST-LIO: LiDAR pose (world = LiDAR at start) to PORT at 10 Hz, relocalization on PORT + 1")
+    p.add_argument("--map_tf", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("X", "Y", "YAW_DEG"),
+                   help="room map frame: the sim world seen from it (map <- world, planar)")
+    p.add_argument("--reloc_noise", type=float, nargs=2, default=(0.0, 0.0), metavar=("CM", "DEG"))
     p.add_argument("--splayed", action="store_true", help="start lying with the legs splayed (real robot after release)")
     p.add_argument("--motor_temp", type=float, default=35.0, help="initial motor temperature [C]")
     p.add_argument("--video", type=str, default=None)
@@ -311,6 +374,7 @@ def main():
         threading.Thread(target=detect_loop, args=(frames_q, args.tags, view), daemon=True).start()
     log = []
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if args.mocap_port else None
+    lio = FakeLio(args) if args.lio else None
     n_steps, render_every = int(args.duration / args.dt), max(1, round(1.0 / (args.fps * args.dt)))
     t0 = time.monotonic()
     late = 0
@@ -332,6 +396,8 @@ def main():
             log.append(np.concatenate([[time.time(), d.time], d.qpos[:7], d.qvel[:6], box, boxq]))
             if udp is not None:
                 mocap.send(udp, ("127.0.0.1", args.mocap_port), d.time, d.qpos[:7], np.concatenate([box, boxq]))
+            if lio is not None:
+                lio.step(d.qpos[:7], k % 20 == 0)
         if cam_renderer is not None and k % round(0.1 / args.dt) == 0:  # RealSense frame for the detector, 10 Hz
             cam_renderer.update_scene(sim.d, camera="realsense")
             frame = (sim.d.time, cam_renderer.render().copy())

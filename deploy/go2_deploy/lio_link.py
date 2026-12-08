@@ -37,12 +37,31 @@ def mount_transform(pos_b=None, tilt_deg=None, roll_deg=None):
     return ry @ rx, pos_b
 
 
+def body_pose_map(R_mw, p_mw, R_wl, p_wl, mount=None):
+    """Planar pose (x, y, yaw) in the room map of the robot body, from the LiDAR pose in the FAST-LIO world."""
+    R_bl, p_bl = mount if mount is not None else mount_transform()
+    R_wb = R_wl @ R_bl.T
+    p_wb = p_wl - R_wb @ p_bl
+    R_mb, p_mb = R_mw @ R_wb, R_mw @ p_wb + p_mw
+    return np.array([p_mb[0], p_mb[1], math.atan2(R_mb[1, 0], R_mb[0, 0])])
+
+
+def map_goal_to_frame(goal_map, body_map):
+    """A goal (x, y, yaw) in the room map, in the frame of the body pose body_map (x forward, y left)."""
+    dx, dy = goal_map[0] - body_map[0], goal_map[1] - body_map[1]
+    c, s = math.cos(body_map[2]), math.sin(body_map[2])
+    yaw = (goal_map[2] - body_map[2] + math.pi) % (2 * math.pi) - math.pi
+    return np.array([c * dx + s * dy, -s * dx + c * dy, yaw])
+
+
 class LioReceiver:
     def __init__(self, port, pos_b=None, tilt_deg=None, roll_deg=None):
         self.R_bl, self.p_bl = mount_transform(pos_b, tilt_deg, roll_deg)
         self.R_lb, self.p_lb = self.R_bl.T, -self.R_bl.T @ self.p_bl  # body in the LiDAR frame
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", port))
+        self.port = port
+        self.reloc_asked, self.reloc_answer = False, None
         self.lock = threading.Lock()
         self.count, self.stamp, self.R_wl, self.p_wl = 0, None, None, None
         self.R0, self.p0 = None, None  # body pose (world) when reset() was called
@@ -70,6 +89,30 @@ class LioReceiver:
                 return None
             R_wl, p_wl = self.R_wl.copy(), self.p_wl.copy()
         return R_wl @ self.R_lb, R_wl @ self.p_lb + p_wl
+
+    def request_reloc(self, timeout=8.0):
+        """Ask lio_bridge.py (PORT + 1) to relocalize in the room map; the answer arrives in a thread (reloc())."""
+        self.reloc_asked, self.reloc_answer = True, None
+
+        def ask():
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(timeout)
+            try:
+                s.sendto(b"reloc", ("127.0.0.1", self.port + 1))
+                self.reloc_answer = json.loads(s.recvfrom(65536)[0])
+            except (OSError, ValueError) as e:
+                self.reloc_answer = {"error": str(e)}
+        threading.Thread(target=ask, daemon=True).start()
+
+    def reloc(self):
+        """None while waiting; then the bridge answer: {R_mw, p_mw, score, ...} or {error}."""
+        return self.reloc_answer
+
+    def body_map_pose(self, ans):
+        """Planar map pose of the body now, with a relocalization answer."""
+        with self.lock:
+            R_wl, p_wl = self.R_wl.copy(), self.p_wl.copy()
+        return body_pose_map(np.array(ans["R_mw"]), np.array(ans["p_mw"]), R_wl, p_wl, (self.R_bl, self.p_bl))
 
     def reset(self):
         """The current body pose becomes the origin (x forward, y left). Returns False without data."""

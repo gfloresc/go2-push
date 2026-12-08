@@ -2,7 +2,8 @@
 # Run the push without the PC: camera + tag detection and the push loop, all on the Jetson, detached from ssh, so
 # the Ethernet cable can be unplugged once it is started. The remote does the rest (START, A; B damps).
 #   ./onboard.sh start <name> <run_push.py args without --iface/--remote/--tags/--log>   # logs in ~/go2push/repo/logs/<name>
-#   with --lio 9873 among the args the LiDAR odometry (lidar/lio.sh) is started too and gives the robot pose
+#   with --lio 9873 among the args the LiDAR odometry (lidar/lio.sh) is started too and gives the robot pose;
+#   with --goal_map X Y YAW too, the goal is in the room map (maps/cuarto.npz) and the robot can start anywhere
 #   ./onboard.sh status | stop
 # Python environment: ~/go2push/venv (installed from wheels copied from the PC; see deploy/README.md).
 cd "$(dirname "$0")/.."
@@ -20,6 +21,8 @@ case "$1" in
     halt
     setsid nohup "$PY" -u tag_bridge.py --local /dev/video4 --refine subpix --exposure 100 --gain 128 \
       > "$OUT/bridge.log" 2>&1 < /dev/null &
+    # --goal_map: the bridge also relocalizes in the room map (ROOM_MAP, default maps/cuarto.npz)
+    case " $* " in *" --goal_map "*) export ROOM_MAP=${ROOM_MAP:-$HOME/go2push/repo/maps/cuarto.npz};; esac
     case " $* " in *" --lio "*) ./lidar/lio.sh start "$NAME" | sed "s/^/LiDAR: /";; esac
     setsid nohup ./run_push_loop.sh "$OUT" --iface eth10 --remote --tags 9871 "$@" > "$OUT/loop_stdout.log" 2>&1 < /dev/null &
     sleep 3; echo "started, logs in $OUT"; tail -2 "$OUT/bridge.log";;
