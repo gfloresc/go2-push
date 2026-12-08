@@ -1,0 +1,13 @@
+{
+  "_note": "Livox Mid-360 on the Go2 EDU, measured by hand 2026-12-07 (robot standing, factory mode). Body frame: x forward, y left, z up, origin at the robot centre (midpoint between front and rear hip motors, 16 in apart). Photos in medidas/. The LiDAR sits on the front of the back, above the front hips, centred, dome tilted forward; tilt to be measured from its IMU at rest.",
+  "pos_from_centre_m": [
+    0.165,
+    0.0,
+    0.17
+  ],
+  "dome_height_above_floor_m": 0.47,
+  "tilt_forward_deg": 12.2,
+  "_z_note": "z = 0.47 m dome height - ~0.30 m standing base height (approximate; barely matters for planar pose)",
+  "roll_deg": -0.8,
+  "_tilt_note": "Livox IMU at rest (robot standing, factory mode): gravity gives 15.27 deg nose down, 0.07 deg roll; robot IMU pitch +3.08 (nose down), roll 0.74 -> mount 12.2 deg nose down, roll ~-0.8 deg"
+}

@@ -1,0 +1,59 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index be3040b..107084f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -57,7 +57,8 @@ find_package(sensor_msgs REQUIRED)
+ find_package(std_msgs REQUIRED)
+ find_package(std_srvs REQUIRED)
+ find_package(visualization_msgs REQUIRED)
+-find_package(pcl_ros REQUIRED)
++# pcl_ros not installed on the Go2 Jetson and not used by the sources
++#find_package(pcl_ros REQUIRED)
+ find_package(pcl_conversions REQUIRED)
+ find_package(livox_ros_driver2 REQUIRED)
+ find_package(rosidl_default_generators REQUIRED)
+@@ -71,14 +72,16 @@ set(dependencies
+   std_msgs
+   std_srvs
+   visualization_msgs
+-  pcl_ros
++#  pcl_ros
++  tf2_ros
+   pcl_conversions
+   livox_ros_driver2
+ )
+ 
+ # Thirdparty libraries
+ find_package(Eigen3 REQUIRED)
+-find_package(PCL REQUIRED COMPONENTS common io)
++find_package(tf2_ros REQUIRED)
++find_package(PCL REQUIRED COMPONENTS common io filters)
+ 
+ message(Eigen: ${EIGEN3_INCLUDE_DIR})
+ message(STATUS "PCL: ${PCL_INCLUDE_DIRS}")
+diff --git a/package.xml b/package.xml
+index 8c39e18..257c58a 100644
+--- a/package.xml
++++ b/package.xml
+@@ -25,7 +25,7 @@
+   <depend>sensor_msgs</depend>
+   <depend>common_interfaces</depend>
+   <depend>tf2</depend>
+-  <depend>pcl_ros</depend>
++  <!-- pcl_ros not used -->
+   <depend>pcl_conversions</depend>
+   <depend>livox_ros_driver2</depend>
+ 
+diff --git a/src/laserMapping.cpp b/src/laserMapping.cpp
+index e5d9950..b2b51e3 100644
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -1112,7 +1112,7 @@ private:
+         if (map_pub_en) publish_map(pubLaserCloudMap_);
+     }
+ 
+-    void map_save_callback(std_srvs::srv::Trigger::Request::ConstSharedPtr req, std_srvs::srv::Trigger::Response::SharedPtr res)
++    void map_save_callback(std_srvs::srv::Trigger::Request::SharedPtr req  /* Foxy: non-const request */, std_srvs::srv::Trigger::Response::SharedPtr res)
+     {
+         RCLCPP_INFO(this->get_logger(), "Saving map to %s...", map_file_path.c_str());
+         if (pcd_save_en)

@@ -38,6 +38,7 @@ from go2_deploy.mocap import MocapReceiver
 from go2_deploy.odometry import LegOdometry, quat_to_matrix
 from go2_deploy import tags as TG
 from go2_deploy.push import FinishSequence, PushPolicy, box_yaw_error, camera_model, to_yaw_frame, yaw_from_quat
+from go2_deploy.lio_link import LioReceiver
 from go2_deploy.tag_link import TagReceiver
 from run_loco import ROOT, release_sport_mode, remote
 
@@ -66,6 +67,8 @@ def main():
     p.add_argument("--mocap_port", type=int, default=9870)
     p.add_argument("--timeout", type=float, default=50.0, help="episode length used in training [s]")
     p.add_argument("--max_mocap_age", type=float, default=0.2)
+    p.add_argument("--lio", type=int, default=None, metavar="PORT",
+                   help="robot pose from the LiDAR odometry on PORT (lidar/lio.sh) instead of the leg odometry, from A on")
     p.add_argument("--tags", type=int, default=None, metavar="PORT", help="box and goal from AprilTag detections on PORT")
     p.add_argument("--goal_tag_gain", type=float, default=0.3, help="per GOAL tag sighting: odometry correction, or goal update with --goal_from_tag")
     p.add_argument("--max_tag_err", type=float, default=2.0, help="reject detections with a larger reprojection error [px]")
@@ -105,6 +108,8 @@ def main():
     use_mocap = args.sim or args.tags is None  # with tags on the robot there is no ground truth
     mocap = MocapReceiver(args.mocap_port) if use_mocap else None
     tag_rx = TagReceiver(args.tags) if args.tags is not None else None
+    lio_rx = LioReceiver(args.lio) if args.lio is not None else None
+    lio_used, lio_lost = 0, 0
     box_tags = TG.lid_tags(args.box, args.lid)  # {tag id: its centre (x, y) in the box frame}
     box_tag = sorted(box_tags) if box_tags else None
     if tag_rx is not None and box_tags is None:
@@ -162,6 +167,17 @@ def main():
             q_s, dq_s = [s.motor_state[i].q for i in range(12)], [s.motor_state[i].dq for i in range(12)]
             quat_s, gyro_s = np.array(s.imu_state.quaternion), np.array(s.imu_state.gyroscope)
             est_xy, est_yaw, est_vel = odom.update(q_s, dq_s, quat_s, gyro_s, s.foot_force, C.POLICY_DT)
+            if lio_rx is not None and t_push is not None:
+                # LiDAR odometry replaces the leg odometry pose (the velocity still comes from the legs); if it stops,
+                # the leg odometry carries on from the last LiDAR pose
+                lp = lio_rx.robot_pose() if lio_rx.age() < 0.3 else None
+                if lp is not None:
+                    est_xy, est_yaw = lp
+                    odom.xy, odom.yaw_offset = np.array(lp[0]), None
+                    odom.yaw = lp[1]
+                    lio_used += 1
+                else:
+                    lio_lost += 1
             if mocap is not None:
                 robot, box, vel_w, age = mocap.get()
             else:  # robot without ground truth: the estimates stand in for it in the log and the result
@@ -260,6 +276,9 @@ def main():
                         # the goal frame starts where the push starts: forget the walking done while the robot was
                         # carried, turned or put on its mark before A (it had turned the frame by up to 96 deg)
                         odom.set_pose(np.zeros(2), 0.0)
+                    if lio_rx is not None:
+                        print(f"[RUN] LiDAR odometry {'on' if lio_rx.reset() else 'NOT AVAILABLE (leg odometry)'}"
+                              f" (last pose {lio_rx.age():.2f} s ago)", flush=True)
                     print("[RUN] pushing", flush=True)
                 est_done = e_pos_est < POS_TOL and abs(e_yaw_est) < YAW_TOL
                 if tag_rx is not None and t_push is not None and t_done is None and push.last_seen is not None:
@@ -378,6 +397,8 @@ def main():
             result += f"; box tag seen {box_seen} times, GOAL tag {goal_seen}, HOME tag {home_seen}, looks {looks}"
             if args.goal_from_tag:
                 result += f", goal ({goal[0]:.2f}, {goal[1]:.2f})"
+            if lio_rx is not None:
+                result += f", LiDAR pose {100 * lio_used / max(1, lio_used + lio_lost):.0f}% of steps"
         print(f"[RESULT] {result}", flush=True)
         ctrl.finish()
         if args.log:

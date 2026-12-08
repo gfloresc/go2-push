@@ -2,6 +2,7 @@
 # Run the push without the PC: camera + tag detection and the push loop, all on the Jetson, detached from ssh, so
 # the Ethernet cable can be unplugged once it is started. The remote does the rest (START, A; B damps).
 #   ./onboard.sh start <name> <run_push.py args without --iface/--remote/--tags/--log>   # logs in ~/go2push/repo/logs/<name>
+#   with --lio 9873 among the args the LiDAR odometry (lidar/lio.sh) is started too and gives the robot pose
 #   ./onboard.sh status | stop
 # Python environment: ~/go2push/venv (installed from wheels copied from the PC; see deploy/README.md).
 cd "$(dirname "$0")/.."
@@ -10,6 +11,7 @@ halt() {  # stop the loop, then the push program (SIGINT: damps and saves its lo
   for i in $(seq 10); do pgrep -f "[r]un_push.py" > /dev/null || break; sleep 1; done; pkill -9 -f "[r]un_push.py"
   pkill -INT -f "[t]ag_bridge.py --local"
   for i in $(seq 5); do pgrep -f "[t]ag_bridge.py --local" > /dev/null || break; sleep 1; done; pkill -9 -f "[t]ag_bridge.py --local"
+  ./lidar/lio.sh stop > /dev/null
 }
 export PY=$HOME/go2push/venv/bin/python LD_LIBRARY_PATH=/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 case "$1" in
@@ -18,10 +20,11 @@ case "$1" in
     halt
     setsid nohup "$PY" -u tag_bridge.py --local /dev/video4 --refine subpix --exposure 100 --gain 128 \
       > "$OUT/bridge.log" 2>&1 < /dev/null &
+    case " $* " in *" --lio "*) ./lidar/lio.sh start "$NAME" | sed "s/^/LiDAR: /";; esac
     setsid nohup ./run_push_loop.sh "$OUT" --iface eth10 --remote --tags 9871 "$@" > "$OUT/loop_stdout.log" 2>&1 < /dev/null &
     sleep 3; echo "started, logs in $OUT"; tail -2 "$OUT/bridge.log";;
   stop)
-    halt; pgrep -af "[r]un_push|[t]ag_bridge" || echo "stopped";;
+    halt; pgrep -af "[r]un_push|[t]ag_bridge|[f]astlio" || echo "stopped";;
   status)
     pgrep -af "[r]un_push|[t]ag_bridge" || echo "nothing running"
     L=$(ls -td "$HOME"/go2push/repo/logs/*/ 2>/dev/null | head -1); [ -n "$L" ] && { echo "== $L"; tail -3 "$L/loop.log" 2>/dev/null; tail -1 "$L/bridge.log"; };;
