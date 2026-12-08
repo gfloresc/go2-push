@@ -41,6 +41,7 @@ from .pushing import (  # noqa: F401
     goal_yaw_curriculum,
     low_posture_cost,
     goal_pose_in_robot_frame,
+    guessed_goal_pose,
     perceived_box_pose,
     robot_box_approach,
     success_bonus,

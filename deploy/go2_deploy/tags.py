@@ -96,13 +96,17 @@ class Tag:
     corners: np.ndarray  # 4x2 pixels: top-left, top-right, bottom-right, bottom-left of the black square
 
 
+REFINE = {"apriltag": cv2.aruco.CORNER_REFINE_APRILTAG,  # most precise, ~10x slower (Jetson: ~200 ms per 1280x720 frame)
+          "subpix": cv2.aruco.CORNER_REFINE_SUBPIX}  # Jetson ~20-40 ms; same pose within 3 mm and 0.2 deg on real frames
+
+
 class TagDetector:
-    def __init__(self, K, dist=None, sizes=None):
+    def __init__(self, K, dist=None, sizes=None, refine="apriltag"):
         self.K = np.asarray(K, dtype=np.float64)
         self.dist = np.zeros(5) if dist is None else np.asarray(dist, dtype=np.float64)
         self.sizes = TAG_SIZE if sizes is None else sizes
         params = cv2.aruco.DetectorParameters()
-        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
+        params.cornerRefinementMethod = REFINE[refine]
         self.detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), params)
 
     def detect(self, gray):

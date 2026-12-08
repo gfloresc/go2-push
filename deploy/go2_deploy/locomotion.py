@@ -50,7 +50,7 @@ class LocomotionPolicy:
     """Frozen 50 Hz policy: 47 observations -> 12 joint targets (SDK order)."""
 
     def __init__(self, onnx_path):
-        self.session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        self.session = ort.InferenceSession(onnx_path, C.ort_options(), providers=["CPUExecutionProvider"])
         self.last_action = np.zeros(12, dtype=np.float32)
 
     def reset(self):

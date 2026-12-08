@@ -44,3 +44,13 @@ CAM_X, CAM_Z, CAM_BLIND_DIST, CAM_TOP_MARGIN = 0.213, 0.18, 0.21, 0.04
 FINISH_BRAKE_S, FINISH_BACK_SPEED, FINISH_BACK_DIST, FINISH_BACK_MAX_S, FINISH_SETTLE_S = 1.0, 0.3, 0.40, 3.0, 2.0
 # success tolerances of the evaluation
 GOAL_POS_TOL, GOAL_YAW_TOL = 0.10, np.radians(8.0)
+
+
+def ort_options():
+    """One ONNX Runtime thread: the policies are tiny (~0.06 ms on the Jetson), and the default thread pool pins
+    threads to cores that are offline on the Jetson (affinity errors) and spins, taking CPU from the control loop."""
+    import onnxruntime as ort
+    o = ort.SessionOptions()
+    o.intra_op_num_threads = 1
+    o.inter_op_num_threads = 1
+    return o

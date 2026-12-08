@@ -107,6 +107,13 @@ def tag_geom(i, half, x, y, z, yaw_deg):
             f'material="tag{i}" contype="0" conaffinity="0" mass="0" group="1"/>')
 
 
+def wall_tag_geom(i, half, x, y, face_deg):
+    """Upright tag plate standing on the floor (bottom edge on it), its face toward ``face_deg``, caption side up."""
+    a = np.radians(face_deg)
+    return (f'<geom type="box" size="{half} {half} 0.0005" pos="{x} {y} {half + 0.001}" '
+            f'xyaxes="{-np.sin(a)} {np.cos(a)} 0 0 0 1" material="tag{i}" contype="0" conaffinity="0" mass="0" group="1"/>')
+
+
 class Sim:
     def __init__(self, args):
         extra, assets = "", ""
@@ -115,10 +122,12 @@ class Sim:
             from go2_deploy.tags import lid_tags as _lid_tags
 
             lid_tags = _lid_tags(args.box[:3], args.lid) if args.box else None
-            ids = sorted({*(t[0] for t in args.floor_tag), *(lid_tags or {})})
+            ids = sorted({*(t[0] for t in args.floor_tag + args.wall_tag), *(lid_tags or {})})
             assets, half = tag_assets([int(i) for i in ids])
             for i, x, y, yaw in args.floor_tag:
                 extra += tag_geom(int(i), half[int(i)], x, y, 0.0006, yaw) + "\n    "
+            for i, x, y, face in args.wall_tag:
+                extra += wall_tag_geom(int(i), half[int(i)], x, y, face) + "\n    "
         if args.box:
             dx, dy, dz, m = args.box
             gx, gy, gyaw = args.goal
@@ -278,6 +287,8 @@ def main():
     p.add_argument("--tags", type=int, default=None, metavar="PORT", help="render the RealSense, detect AprilTags, send to PORT")
     p.add_argument("--floor_tag", type=float, nargs=4, action="append", default=[], metavar=("ID", "X", "Y", "YAW_DEG"),
                    help="floor tag; YAW_DEG is the direction of its caption side (tag +y)")
+    p.add_argument("--wall_tag", type=float, nargs=4, action="append", default=[], metavar=("ID", "X", "Y", "FACE_DEG"),
+                   help="upright tag standing on the floor, facing FACE_DEG (180: toward a robot behind it on -x)")
     p.add_argument("--cam_tilt", type=float, default=None, help="RealSense tilt [deg] (default go2_deploy.tags.CAM_TILT)")
     args = p.parse_args()
 

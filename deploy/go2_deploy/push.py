@@ -61,7 +61,7 @@ class PushPolicy:
     """
 
     def __init__(self, onnx_path, box_size, goal_xy_yaw):
-        self.session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        self.session = ort.InferenceSession(onnx_path, C.ort_options(), providers=["CPUExecutionProvider"])
         self.box_size = np.asarray(box_size, dtype=np.float32)
         self.goal = np.asarray(goal_xy_yaw, dtype=np.float64)
         self.reset()

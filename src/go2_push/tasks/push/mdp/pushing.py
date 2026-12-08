@@ -269,6 +269,52 @@ def goal_pose_in_robot_frame(env: ManagerBasedEnv, command_name: str = "box_goal
     return torch.stack([rel[:, 0], rel[:, 1], torch.cos(dyaw), torch.sin(dyaw)], dim=1)
 
 
+class guessed_goal_pose(ManagerTermBase):
+    """Goal as the real robot knows it: a guess until its floor sign (GOAL tag) is seen, then the true goal.
+
+    On the robot the goal is first only where it was told to be, measured by eye, and the camera (up to ~1.7 m, and
+    while pushing hardly past the box) reads the sign only near the end (deploy/run_push.py --goal_from_tag). In a
+    fraction ``guess_frac`` of the episodes the observed goal is off by a uniform offset in a disk of radius
+    ``guess_radius`` until the robot base comes within ``reveal_dist`` (per episode) of the true goal; from then on
+    (latched) it is the true goal. Same output as :func:`goal_pose_in_robot_frame`; rewards and success use the true
+    goal, so the policy must correct the push once the goal is revealed.
+    """
+
+    def __init__(self, cfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        n, dev = env.num_envs, env.device
+        self.offset = torch.zeros(n, 2, device=dev)
+        self.reveal_dist = torch.ones(n, device=dev)
+        self.revealed = torch.ones(n, dtype=torch.bool, device=dev)
+
+    def reset(self, env_ids=None):
+        if env_ids is None or isinstance(env_ids, slice):
+            ids = torch.arange(self.num_envs, device=self.device)[env_ids if isinstance(env_ids, slice) else slice(None)]
+        else:
+            ids = torch.as_tensor(env_ids, device=self.device)
+        p = self.cfg.params
+        k = len(ids)
+        r = p.get("guess_radius", 0.4) * torch.sqrt(torch.rand(k, device=self.device))
+        a = 2.0 * math.pi * torch.rand(k, device=self.device)
+        guess = torch.rand(k, device=self.device) < p.get("guess_frac", 0.7)
+        self.offset[ids] = torch.where(guess.unsqueeze(1), torch.stack([r * torch.cos(a), r * torch.sin(a)], 1), 0.0)
+        lo, hi = p.get("reveal_dist_range", (0.6, 1.0))
+        self.reveal_dist[ids] = lo + (hi - lo) * torch.rand(k, device=self.device)
+        self.revealed[ids] = ~guess
+
+    def __call__(self, env: ManagerBasedEnv, command_name: str = "box_goal", guess_frac: float = 0.7,
+                 guess_radius: float = 0.4, reveal_dist_range: tuple[float, float] = (0.6, 1.0)) -> torch.Tensor:
+        pos, yaw_q = _robot_yaw_frame(env)
+        term = env.command_manager.get_term(command_name)
+        near = torch.linalg.norm(term.goal_w[:, :2] - pos[:, :2], dim=1) < self.reveal_dist
+        self.revealed |= near
+        goal = term.goal_w.clone()
+        goal[:, :2] += torch.where(self.revealed.unsqueeze(1), 0.0, self.offset)
+        rel = math_utils.quat_apply_inverse(yaw_q, goal - pos)
+        dyaw = wrap(term.goal_yaw - _yaw(yaw_q))
+        return torch.stack([rel[:, 0], rel[:, 1], torch.cos(dyaw), torch.sin(dyaw)], dim=1)
+
+
 # -- privileged (critic) ---------------------------------------------------------------------------
 
 

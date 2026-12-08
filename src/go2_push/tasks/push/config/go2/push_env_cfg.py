@@ -485,3 +485,21 @@ class Go2PushNoBackFlatEnvCfg(Go2PushCornerTagsFlatEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.rewards.backward = RewTerm(func=mdp.backward_speed, weight=-2.0)
+
+
+@configclass
+class Go2PushGuessGoalFlatEnvCfg(Go2PushNoBackFlatEnvCfg):
+    """Stage 3o: the goal is a guess (up to 0.4 m off) until the robot comes near it, then the true goal.
+
+    Real tests (2026-12-07) with the goal placed by eye: the robot pushes to where it was told the goal is, and its
+    camera reads the goal sign only at the end (up to ~1.7 m, and while pushing hardly past the box). In MuJoCo with
+    deploy/run_push.py --goal_from_tag the sign fixes the goal estimate, but 3n then leaves the box 10-18 cm off: it
+    never practised correcting a box that is already near the goal. In 70% of the episodes the policy's goal is now
+    off by up to 0.4 m until the robot base is within 0.4-0.7 m of the true goal (box at the goal: base ~0.5 m from it) (:class:`guessed_goal_pose`); the
+    critic keeps the true goal. Continued from 3n (same observations and actions).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.observations.policy.goal = ObsTerm(
+            func=mdp.guessed_goal_pose, params={"guess_frac": 0.7, "guess_radius": 0.4, "reveal_dist_range": (0.4, 0.7)})
