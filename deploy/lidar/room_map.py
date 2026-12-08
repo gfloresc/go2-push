@@ -136,26 +136,30 @@ def relocalize(scan_pts, mp, yaw_step=1.0):
     """Pose (x, y, yaw) of the levelled LiDAR frame of a stationary scan in the map frame, and a match score."""
     R, floor, ceiling = level(scan_pts)
     xy = band_xy(scan_pts, R, floor, ceiling)
-    if len(xy) > 4000:
-        xy = xy[np.random.default_rng(0).choice(len(xy), 4000, replace=False)]
-    like = np.exp(-0.5 * (mp["dist"] / SIGMA) ** 2)
+    if len(xy) > 3000:
+        xy = xy[np.random.default_rng(0).choice(len(xy), 3000, replace=False)]
+    # coarse search on a 2x coarser likelihood (max-pooled), every 2 deg; the Gauss-Newton refine does the rest
+    like = np.exp(-0.5 * (mp["dist"] / (2 * SIGMA)) ** 2)
+    H0, W0 = like.shape[0] // 2 * 2, like.shape[1] // 2 * 2
+    like = like[:H0, :W0].reshape(H0 // 2, 2, W0 // 2, 2).max(axis=(1, 3))
+    res = 2 * RES
     H, Wd = like.shape
     F = np.fft.rfft2(like, s=(2 * H, 2 * Wd))
     best = (-1, None)
-    for yaw in np.radians(np.arange(0, 360, yaw_step)):
+    for yaw in np.radians(np.arange(0, 360, 2 * yaw_step)):
         c, s = math.cos(yaw), math.sin(yaw)
         p = xy @ np.array([[c, s], [-s, c]])
-        ij = np.floor(p / RES).astype(int)
+        ij = np.floor(p / res).astype(int)
         m = ij.min(0)
         ij -= m
-        img = np.zeros((2 * H, 2 * Wd), np.float32)
+        img = np.zeros((2 * H, 2 * Wd))
         ok = (ij[:, 0] < 2 * H) & (ij[:, 1] < 2 * Wd)
         np.add.at(img, (ij[ok, 0], ij[ok, 1]), 1.0)
         corr = np.fft.irfft2(F * np.conj(np.fft.rfft2(img)), s=(2 * H, 2 * Wd))
         k = np.unravel_index(np.argmax(corr), corr.shape)
         if corr[k] > best[0]:
             sh = np.array([k[0] if k[0] < H else k[0] - 2 * H, k[1] if k[1] < Wd else k[1] - 2 * Wd])
-            t = mp["origin"] + (sh - m) * RES  # scan cell ij -> map cell ij + sh, and ij = floor(p / RES) - m
+            t = mp["origin"] + (sh - m) * res  # scan cell ij -> map cell ij + sh, and ij = floor(p / res) - m
             best = (corr[k], (yaw, t))
     yaw, t = best[1]
     pose = refine(xy, mp, np.array([t[0], t[1], yaw]))
