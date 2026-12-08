@@ -27,6 +27,7 @@ parser.add_argument("--video", type=str, required=True)
 parser.add_argument("--finish", action="store_true", help="After the goal: brake, back off and stand up (push_finish.py).")
 parser.add_argument("--back_speed", type=float, default=0.3)
 parser.add_argument("--back_s", type=float, default=1.6, help="0.3 m/s for 1.6 s backs off ~40 cm.")
+parser.add_argument("--plain", action="store_true", help="No captions or title card; episode info goes to <video>.json.")
 parser.add_argument("--title", type=str, default="Política jerárquica RL (empuje 10 Hz + locomoción 50 Hz), etapa 3e")
 add_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -62,6 +63,8 @@ CAM_COLORS = {"ve la caja": (90, 170, 120), "tapada (estima)": (200, 80, 80), "f
 
 def caption(img, top, bottom=None, cam=None):
     """Semi-transparent bands with the box description (top), the outcome (bottom) and the camera state."""
+    if args_cli.plain:
+        return img
     im = Image.fromarray(img).convert("RGBA")
     over = Image.new("RGBA", im.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(over)
@@ -108,7 +111,8 @@ def main():
         env_cfg.episode_length_s += push_finish.FINISH_S + 1.0
     from isaaclab_visualizers.newton.newton_visualizer_cfg import NewtonGLVisualizerCfg
 
-    env_cfg.sim.visualizer_cfgs = NewtonGLVisualizerCfg(headless=False, window_width=1280, window_height=720, focal_length=18.0)
+    env_cfg.sim.visualizer_cfgs = NewtonGLVisualizerCfg(headless=False, window_width=1280, window_height=720, focal_length=18.0,
+                                                     visible_env_indices=boxes)
     args_cli.device = env_cfg.sim.device
 
     with launch_simulation(env_cfg, args_cli):
@@ -184,14 +188,21 @@ def main():
                         frames.append(caption(last, top, stage, cam=cam_state))
                 if last is not None:
                     frames += [caption(last, top, outcome)] * int(2.0 * FPS)
-                summary.append((top, outcome))
+                summary.append(dict(start=summary[-1]["end"] if summary else 0, end=len(frames), box=[sx, sy, sz],
+                                    mass=float(mass[k]), t_goal=t_goal, outcome=outcome))
                 print(f"[DEMO] {top} -> {outcome}")
 
         shape = frames[0].shape
         intro = title_card(shape, [("Go2: empuje de cajas con la cabeza", FONT_T),
                                    (args_cli.title, FONT),
                                    (f"{len(boxes)} cajas de distintos tamaños y masas, meta con posición y orientación", FONT)])
-        frames = [intro] * int(3.0 * FPS) + frames
+        if args_cli.plain:
+            import json
+
+            with open(os.path.splitext(args_cli.video)[0] + ".json", "w") as fh:
+                json.dump(dict(fps=FPS, episodes=summary), fh, indent=1)
+        else:
+            frames = [intro] * int(3.0 * FPS) + frames
         import imageio.v2 as imageio
 
         imageio.mimwrite(args_cli.video, frames, fps=FPS, codec="libx264", quality=8, macro_block_size=8)
