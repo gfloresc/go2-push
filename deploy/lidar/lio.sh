@@ -16,7 +16,9 @@ case "$1" in
   map) halt; cd "$CFG"; MAPS=$HOME/go2push/repo/maps; mkdir -p "$MAPS"
     LIO_DENSE=1 setsid nohup ros2 launch lio.launch.py > "$OUT/$2_map_lio.log" 2>&1 < /dev/null &
     sleep 12; python3 -u "$CFG/rec_cloud.py" "$MAPS/$2_rec.npz" "${3:-15}" && halt
-    python3 "$HERE/room_map.py" build "$MAPS/$2_rec.npz" "$MAPS/$2.npz" --seconds "${3:-15}";;
+    # the map comes from the first 38 s, standing still: with the walk the drift smears the floor (found at the
+    # wrong height, the whole room was taken as obstacles)
+    python3 "$HERE/room_map.py" build "$MAPS/$2_rec.npz" "$MAPS/$2.npz" --seconds 38;;
   stop) halt; echo stopped;;
   status) pgrep -af "[f]astlio_mapping|[l]ivox_ros_driver2_node|[l]io_bridge" | cut -c1-100;;
 esac
