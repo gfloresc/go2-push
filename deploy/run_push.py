@@ -423,7 +423,7 @@ def main():
                                                vel_b, gyro, projected_gravity(quat))
                         seen, box_tag_meas = box_tag_meas is not None, None
                         ctrl.set_command(push(obs))
-                        log.append(dict(t=now - t_push, obs=obs, raw=push.last_action.copy(), cmd=ctrl.command.copy(),
+                        log.append(dict(t=now - t_push, wall=time.time(), obs=obs, raw=push.last_action.copy(), cmd=ctrl.command.copy(),
                                         robot=robot, box=box, e_pos=e_pos, e_yaw=e_yaw, odom_xy=est_xy, odom_yaw=est_yaw,
                                         odom_vel=est_vel, true_vel=quat_rotate_inverse(robot[3:7], vel_w), stance=odom.n_stance,
                                         box_est=push.last_seen.copy(), seen=seen, covered=covered,
@@ -437,7 +437,7 @@ def main():
                         obs = push.observation(robot_xy, robot_yaw, box_est if visible or first else None, covered,
                                                vel_b, gyro, projected_gravity(quat))
                         ctrl.set_command(push(obs))
-                        log.append(dict(t=now - t_push, obs=obs, raw=push.last_action.copy(), cmd=ctrl.command.copy(),
+                        log.append(dict(t=now - t_push, wall=time.time(), obs=obs, raw=push.last_action.copy(), cmd=ctrl.command.copy(),
                                         robot=robot, box=box, e_pos=e_pos, e_yaw=e_yaw, odom_xy=est_xy, odom_yaw=est_yaw,
                                         odom_vel=est_vel, true_vel=quat_rotate_inverse(robot[3:7], vel_w), stance=odom.n_stance))
                     k += 1

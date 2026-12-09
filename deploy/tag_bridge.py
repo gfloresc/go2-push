@@ -13,11 +13,14 @@ Intrinsics: nominal for the D435i RGB at 1280x720 (fx = fy = 920, centred) until
 """
 
 import argparse
+import json
 import os
+import queue
 import signal
 import socket
 import struct
 import subprocess
+import threading
 import time
 import zlib
 
@@ -100,6 +103,48 @@ def draw(gray, dets):
     return img
 
 
+class Recorder:
+    """Every frame to DIR/camera.bin (time, size, half-resolution JPEG) and its detections to DIR/camera_tags.jsonl,
+    written by a thread so detection does not wait for the disk; frames are dropped if the queue fills.
+    ``cam_replay.py`` turns them into a video lined up with the run_push.py logs (same clock: time.time())."""
+
+    def __init__(self, path, quality=80):
+        os.makedirs(path, exist_ok=True)
+        self.bin = open(os.path.join(path, "camera.bin"), "ab")
+        self.tags = open(os.path.join(path, "camera_tags.jsonl"), "a")
+        self.quality, self.q, self.dropped = quality, queue.Queue(maxsize=30), 0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def put(self, t, gray, dets):
+        info = [dict(id=int(tg.id), err=round(float(tg.err_px), 2), c=np.round(tg.corners, 1).tolist(),
+                     d=round(float(np.linalg.norm(tg.t_ct)), 3)) for tg in dets]
+        try:
+            self.q.put_nowait((t, gray, info))
+        except queue.Full:
+            self.dropped += 1
+
+    def _run(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                break
+            t, gray, info = item
+            small = cv2.resize(gray, (gray.shape[1] // 2, gray.shape[0] // 2), interpolation=cv2.INTER_AREA)
+            ok, jpg = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+            if ok:
+                self.bin.write(struct.pack("<dI", t, len(jpg)) + jpg.tobytes())
+                self.tags.write(json.dumps(dict(t=t, tags=info)) + "\n")
+                self.bin.flush()  # the bridge is stopped with a signal: keep what is written
+                self.tags.flush()
+
+    def close(self):
+        self.q.put(None)
+        self.thread.join(timeout=5)
+        self.bin.close()
+        self.tags.close()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="192.168.123.18")
@@ -119,6 +164,8 @@ def main():
     p.add_argument("--cx", type=float, default=None)
     p.add_argument("--cy", type=float, default=None)
     p.add_argument("--save", default=None, help="directory: video with the detections drawn")
+    p.add_argument("--record", default=None,
+                   help="directory: keep every frame (half resolution) and its detections for cam_replay.py")
     p.add_argument("--snapshot", default=None, help="save one frame (PNG) and exit")
     p.add_argument("--settle", type=float, default=3.0, help="--snapshot: wait this long for the auto-exposure [s]")
     args = p.parse_args()
@@ -128,6 +175,7 @@ def main():
     proc = launch(args.port, args.dev, args.fps, extra) if args.launch else None
     out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     det, writer = None, None
+    rec = Recorder(args.record) if args.record else None
     n, ids, t0 = 0, {}, time.monotonic()
     t_start = time.monotonic()
     try:
@@ -151,6 +199,8 @@ def main():
                 break
             dets = det.detect(gray)
             tag_link.send(out, ("127.0.0.1", args.out_port), t, dets)
+            if rec is not None:
+                rec.put(t, gray, dets)
             if args.save:
                 if writer is None:
                     import imageio
@@ -164,13 +214,16 @@ def main():
             if time.monotonic() - t0 > 2.0:
                 dt = time.monotonic() - t0
                 seen = ", ".join(f"{i}:{100 * k / n:.0f}%" for i, k in sorted(ids.items())) or "none"
-                print(f"[BRIDGE] {n / dt:.1f} frames/s, tags seen {seen}", flush=True)
+                print(f"[BRIDGE] {n / dt:.1f} frames/s, tags seen {seen}"
+                      + (f", {rec.dropped} frames not recorded" if rec is not None and rec.dropped else ""), flush=True)
                 n, ids, t0 = 0, {}, time.monotonic()
     except KeyboardInterrupt:
         pass
     finally:
         if writer is not None:
             writer.close()
+        if rec is not None:
+            rec.close()
         if args.launch:
             stop_remote(proc)
 

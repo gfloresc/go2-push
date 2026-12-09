@@ -19,7 +19,7 @@ case "$1" in
   start)
     NAME=$2; shift 2; OUT=$HOME/go2push/repo/logs/$NAME; mkdir -p "$OUT"
     halt
-    setsid nohup "$PY" -u tag_bridge.py --local /dev/video4 --fps 15 --threads 4 --refine subpix --exposure 100 --gain 128 \
+    setsid nohup "$PY" -u tag_bridge.py --local /dev/video4 --fps 15 --threads 4 --refine subpix --exposure 100 --gain 128 --record "$OUT/camera" \
       > "$OUT/bridge.log" 2>&1 < /dev/null &
     # --goal_map: the bridge also relocalizes in the room map (ROOM_MAP, default maps/cuarto.npz)
     case " $* " in *" --goal_map "*) export ROOM_MAP=${ROOM_MAP:-$HOME/go2push/repo/maps/cuarto.npz};; esac

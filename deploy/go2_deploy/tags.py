@@ -107,6 +107,11 @@ class TagDetector:
         self.sizes = TAG_SIZE if sizes is None else sizes
         params = cv2.aruco.DetectorParameters()
         params.cornerRefinementMethod = REFINE[refine]
+        # box at the head: its tags fill a quarter of the image and run into the bottom edge. Threshold windows up
+        # to 53 px (default 23) and no border margin: in real pushes (recorded frames) a tag was found in 77% of
+        # the frames instead of 66%, with 58% more tags, for ~15% more time; far tags unchanged
+        params.adaptiveThreshWinSizeMin, params.adaptiveThreshWinSizeMax, params.adaptiveThreshWinSizeStep = 3, 53, 25
+        params.minDistanceToBorder = 0
         self.detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), params)
 
     def detect(self, gray):
