@@ -29,6 +29,9 @@ from .locomotion import LocomotionPolicy, clip_command, projected_gravity
 PASSIVE, STAND, POLICY, LIE, DAMP = "PASSIVE", "STAND", "POLICY", "LIE", "DAMP"
 POS_STOP, VEL_STOP = 2.146e9, 16000.0  # "no position/velocity target" in LowCmd
 Q_FOLDED = np.array([C.Q_DEFAULT[C.POLICY_TO_SDK][i] if i % 3 == 0 else (1.36, -2.65)[i % 3 - 1] for i in range(12)])
+# lying pose of the Unitree stand-down example (SDK order FR, FL, RR, RL): hips slightly inward, so the folded legs
+# stay under the body when they are let go (from Q_FOLDED, hips outward, the rear legs splayed out)
+Q_LIE = np.array([0.0473, 1.2219, -2.4438, -0.0473, 1.2219, -2.4438] * 2)
 
 
 class Go2Controller:
@@ -36,7 +39,8 @@ class Go2Controller:
                  max_tilt_deg=50.0, state_timeout=0.1, max_joint_dev=1.0, stuck_time=1.5, max_temp=70,
                  warn_temp=60, max_track_err=0.45):
         self.policy = LocomotionPolicy(policy_path)
-        self.lie_time, self.lie_rise_time, self.lie_hold_time = lie_time, 1.5, 1.0
+        self.lie_time, self.lie_rise_time, self.lie_hold_time, self.lie_release_time = lie_time, 1.5, 1.0, 2.0
+        self.rest_kp = 20.0  # holding the folded legs while lying
         self.fold_time, self.stand_time, self.stand_kp, self.stand_kd = fold_time, stand_time, stand_kp, stand_kd
         self.damp_kd, self.max_temp, self.warn_temp, self.max_track_err = damp_kd, max_temp, warn_temp, max_track_err
         self.track_err, self.temp_print_t = 0.0, 0.0
@@ -148,9 +152,15 @@ class Go2Controller:
                 q_des = (1 - a) * self.q_stand0 + a * q_stand
             else:
                 a = ramp((el - self.lie_rise_time - self.lie_hold_time) / self.lie_time)
-                q_des = (1 - a) * q_stand + a * Q_FOLDED
+                q_des = (1 - a) * q_stand + a * Q_LIE
             kp, kd = self.stand_kp, self.stand_kd
-            if el > self.lie_rise_time + self.lie_hold_time + self.lie_time + 0.5:
+            # folded and resting on the belly: let go of the legs gradually, as the factory stand-down does; cutting
+            # the stiffness at once let the legs splay out and the body drop
+            rel = el - (self.lie_rise_time + self.lie_hold_time + self.lie_time + 0.5)
+            if rel > 0.0:
+                a = ramp(rel / self.lie_release_time)
+                kp, kd = (1 - a) * self.stand_kp + a * self.rest_kp, (1 - a) * self.stand_kd + a * self.damp_kd
+            if rel > self.lie_release_time:
                 self.set_mode(DAMP, "(lying down)")
                 q_des, kp, kd = None, 0.0, self.damp_kd
         elif self.mode == STAND:
@@ -177,6 +187,12 @@ class Go2Controller:
                     q_des = None
         if self.mode in (PASSIVE, DAMP):
             q_des, kp, kd = None, 0.0, self.damp_kd
+            lying = self.reason == "(lying down)" if self.mode == DAMP else np.abs(q - Q_LIE).max() < 0.35
+            if lying:
+                # lying folded (after lying down, or already so when the program starts): keep the legs softly under
+                # the body, as the factory controller does (fully limp, the rear legs splay out under the weight);
+                # an emergency, or any other pose, damps fully
+                q_des, kp = Q_LIE, self.rest_kp
         self.last_q_des, self.last_kp = q_des, kp
 
         for i in range(12):
@@ -200,7 +216,8 @@ class Go2Controller:
         while self.mode == LIE:
             self.step()
             time.sleep(C.POLICY_DT)
-        self.set_mode(DAMP, "(exit)")
+        if self.mode != DAMP:  # keep the reason: after lying down the legs stay held
+            self.set_mode(DAMP, "(exit)")
         for _ in range(25):
             self.step()
             time.sleep(C.POLICY_DT)
