@@ -1,156 +1,248 @@
 # Copyright (c) 2026, Gerardo Flores (RAPTOR Lab, TAMIU).
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Draft paper video: method, Isaac Lab, MuJoCo sim-to-sim and real pushes with a synced top view from the logs.
+"""Draft paper video: how it works (animated, from a real run), Isaac Lab, MuJoCo sim-to-sim and real pushes.
 
+White background, Computer Modern text and math (matplotlib mathtext, no TeX install needed), one blue accent.
 Real clips are phone videos synced by hand to the robot logs (``T_PUSH``: video second at which the push starts,
-found from the motion in the video and the logged stand/policy times).
+found from the motion in the video and the logged stand/policy times). A run with ``camera`` also shows the onboard
+RealSense frames (tag_bridge.py --record) with the tag detections, lined up through the robot clock. The "how it
+works" scenes replay that run: its path, its commands, its joint targets and what its camera saw.
 
 .. code-block:: bash
 
-    uv run --extra video python scripts/paper_video.py --out videos/paper/go2_push_draft.mp4
+    uv run --extra video python scripts/paper_video.py --out videos/paper/go2_push_v3.mp4
 """
 
 import argparse
+import functools
+import io
 import json
 import math
 import os
 import re
+import struct
 
 import imageio.v2 as imageio
 import matplotlib
+
+matplotlib.use("Agg")
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from matplotlib.figure import Figure
+from PIL import Image, ImageDraw, ImageFilter
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--out", default="videos/paper/go2_push_draft.mp4")
+parser.add_argument("--out", default="videos/paper/go2_push_v3.mp4")
 parser.add_argument("--isaac", default="videos/paper/isaac_3n_plain.mp4")
-parser.add_argument("--mujoco", default="logs/3n/linea/recta.mp4")
-parser.add_argument("--narration", default="videos/paper/narration", help="WAVs from paper_narration.py.")
-parser.add_argument("--preview", action="store_true", help="Only write a still of each section.")
+parser.add_argument("--isaac_eps", default="videos/paper/isaac_3n_fixed.mp4",
+                    help="Labelled Isaac episodes (box 23 and box 52, rendered with the box-size fix); skipped if missing.")
+parser.add_argument("--mujoco", default="videos/paper/mj/recta.mp4")
+parser.add_argument("--narration", default="videos/paper/narration_cb", help="WAVs from paper_narration_chatterbox.py.")
+parser.add_argument("--preview", action="store_true", help="Only write stills of each card and scene.")
 args = parser.parse_args()
 
 W, H, FPS = 1920, 1080, 30
-BG, PANEL, INK, INK2, INK3 = (17, 20, 27), (29, 33, 43), (236, 238, 242), (168, 174, 186), (110, 116, 130)
-BLUE, LBLUE, GREEN, BOX, RED = (88, 142, 214), (150, 186, 236), (86, 172, 122), (176, 152, 120), (200, 84, 84)
-_TTF = os.path.join(os.path.dirname(matplotlib.__file__), "mpl-data/fonts/ttf")
+BG, INK, INK2, INK3, RULE, GRID = (255, 255, 255), (17, 17, 17), (80, 80, 80), (150, 150, 150), (214, 214, 214), (236, 236, 236)
+ACC, ACC_L, ACC_BG = (0, 82, 155), (150, 180, 214), (238, 244, 251)  # robot / accent
+GOAL_C = (0, 122, 94)  # goal
+NEG = (150, 40, 40)  # penalties
+BOX_E, BOX_F, BOX_D = (40, 40, 40), (200, 200, 200), (238, 238, 238)  # box edge, fill when seen, fill when estimated
+MX = 96  # left/right margin
+# Beamer look: sans text and upright sans digits, CM italic letters and symbols (\pm breaks with cmss10: avoid it)
+matplotlib.rcParams.update({"mathtext.fontset": "custom", "mathtext.rm": "cmss10", "mathtext.sf": "cmss10",
+                            "mathtext.it": "cmmi10", "mathtext.bf": "cmb10", "mathtext.cal": "cmsy10",
+                            "mathtext.tt": "cmtt10", "mathtext.fallback": "cm"})
+FONT_BODY, FONT_HEAD = "cmss10", "cmss10"  # Computer Modern Sans (Beamer), option B; see docs/figuras/tipografias_video.png for others
+_ACCENTS = {"í": r"$\mathsf{\acute{\i}}$", "é": r"$\mathsf{\acute{e}}$", "ó": r"$\mathsf{\acute{o}}$",
+            "á": r"$\mathsf{\acute{a}}$"}
 
 
-def font(size, bold=False, italic=False):
-    name = "STIXGeneral" + ("Bol" if bold else "") + ("Ita" if italic else "") + ".ttf"
-    if bold and italic:
-        name = "STIXGeneralBolIta.ttf"
-    return ImageFont.truetype(os.path.join(_TTF, name), size)
+# ----------------------------------------------------------------------------------------------- text (Computer Modern)
+@functools.lru_cache(maxsize=16384)
+def tex(s, px, color=INK, bold=False):
+    """Text with $math$ in Computer Modern, px = em size in pixels. RGBA image of fixed height 1.6 px with the
+    baseline at 1.15 px from the top, so pieces of one line share a baseline whatever their accents or descenders."""
+    for k, v in _ACCENTS.items():
+        s = s.replace(k, v)
+    hp, base = math.ceil(1.6 * px), 1.15 * px
+    fig = Figure(figsize=(1, hp / 100), dpi=100, facecolor="none")
+    t = fig.text(0, 0, s, fontsize=px * 0.72, family=[FONT_HEAD if bold else FONT_BODY, "DejaVu Serif"],
+                 color=tuple(c / 255 for c in color), va="baseline")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    cv = FigureCanvasAgg(fig)
+    wpx = math.ceil(t.get_window_extent(cv.get_renderer()).width) + 6
+    fig.set_size_inches(wpx / 100, hp / 100)
+    t.set_position((2 / wpx, 1 - base / hp))
+    cv.draw()
+    return Image.fromarray(np.asarray(cv.buffer_rgba()).copy())
 
 
-F_T, F_H, F_M, F_S, F_XS = font(64, True), font(40, True), font(32), font(27), font(23)
+def put(im, xy, s, px, color=INK, bold=False, align="left", alpha=1.0):
+    """Paste text at xy (top-left; align centre/right moves x); returns its width."""
+    if alpha <= 0:
+        return 0
+    t = tex(s, px, color, bold)
+    x, y = xy
+    y -= 0.3 * px  # top of the image is 0.3 em above the cap height
+    if align == "center":
+        x -= t.width / 2
+    elif align == "right":
+        x -= t.width
+    if alpha < 1:
+        t = t.copy()
+        t.putalpha(t.getchannel("A").point(lambda v: int(v * alpha)))
+    im.paste(t, (round(x), round(y)), t)
+    return t.width
 
-# real runs (logs/real/E_lidar, 2026-12-07, policy 3n, LiDAR odometry); T_PUSH from the video motion
-RUNS = [
-    dict(video="videos_raw/WhatsApp Video 2026-12-08 at 12.23.30 AM.mp4", log="logs/real/E_lidar/run6", T_PUSH=19.0,
-         trial=6, note="Tethered (Ethernet) for logging"),
-    dict(video="videos_raw/WhatsApp Video 2026-12-08 at 12.21.49 AM.mp4", log="logs/real/E_lidar/run7", T_PUSH=9.3,
-         trial=7, note="Untethered: everything on the onboard Jetson"),
-]
-ISAAC_EPS, ISAAC_SPEED = (0, 1, 3, 5), 2.0  # episodes of the Isaac render shown, playback speed
-BOX_SIZE, GOAL, POS_TOL = 0.23, np.array([2.0, 0.0]), 0.10
+
+def width(s, px, bold=False):
+    return tex(s, px, INK, bold).width
 
 
-# ----------------------------------------------------------------------------------------------- drawing helpers
+def mix(c, a):
+    """Colour c faded towards the white background (a = 1: full colour)."""
+    return tuple(round(BG[i] + (c[i] - BG[i]) * a) for i in range(3))
+
+
+def ease(x):
+    x = min(max(x, 0.0), 1.0)
+    return 0.5 - 0.5 * math.cos(math.pi * x)
+
+
+def paste_a(im, src, xy, a=1.0):
+    if a <= 0:
+        return
+    if a >= 1:
+        im.paste(src, xy)
+        return
+    x, y = xy
+    reg = im.crop((x, y, x + src.width, y + src.height))
+    im.paste(Image.blend(reg, src.convert("RGB"), a), xy)
+
+
+# ----------------------------------------------------------------------------------------------- layout helpers
 def canvas():
     return Image.new("RGB", (W, H), BG)
 
 
-def ctext(d, y, txt, f, fill=INK):
-    d.text(((W - d.textlength(txt, font=f)) / 2, y), txt, font=f, fill=fill)
+def upper(s):
+    """Upper case outside $math$."""
+    return "$".join(p if i % 2 else p.upper() for i, p in enumerate(s.split("$")))
 
 
-def header(d, kicker, title, sub=None):
-    d.text((64, 34), kicker.upper(), font=F_XS, fill=INK3)
-    d.text((64, 62), title, font=F_H, fill=INK)
+def header(im, kicker, title, sub=None):
+    d = ImageDraw.Draw(im)
+    put(im, (MX, 49), upper(kicker), 21, INK3, True)
+    put(im, (MX, 84), title, 46, INK, True)
     if sub:
-        d.text((64, 110), sub, font=F_S, fill=INK2)
+        put(im, (MX, 146), sub, 27, INK2)
 
 
-def badge(d, x, y, txt):
-    tw = d.textlength(txt, font=F_S)
-    d.rounded_rectangle([x - tw - 28, y, x, y + 42], radius=8, fill=PANEL)
-    d.text((x - tw - 14, y + 5), txt, font=F_S, fill=INK)
+def footer(im, txt):
+    ImageDraw.Draw(im).line([(MX, H - 60), (W - MX, H - 60)], fill=RULE, width=1)
+    put(im, (MX, H - 50), txt, 24, INK2)
 
 
-def fit(img, box):
-    """Paste img scaled to fit box=(x, y, w, h) (centred); returns the pasted rectangle."""
+def fit(img, box, sharpen=False):
+    """img scaled to fit box=(x, y, w, h), centred; returns it and its top-left corner."""
     x, y, w, h = box
     s = min(w / img.width, h / img.height)
     im = img.resize((round(img.width * s), round(img.height * s)), Image.LANCZOS)
-    ox, oy = x + (w - im.width) // 2, y + (h - im.height) // 2
-    return im, (ox, oy)
+    if sharpen and s > 1.2:  # phone clips are 848 x 478: upscaled, a light unsharp mask restores the edges
+        im = im.filter(ImageFilter.UnsharpMask(radius=1.6, percent=55, threshold=2))
+    return im, (x + (w - im.width) // 2, y + (h - im.height) // 2)
 
 
-def title_card(lines, sub_lines=()):
-    im = canvas()
+def label_under(im, x, y, w, left, right=None, color=INK, mark=None):
+    """Caption line under a video: optional square marker, text left, text right (speed)."""
     d = ImageDraw.Draw(im)
-    y = H // 2 - 60 - 22 * len(sub_lines)
-    for txt, f, c in lines:
-        ctext(d, y, txt, f, c)
-        y += f.size + 26
-    y += 10
-    for txt in sub_lines:
-        ctext(d, y, txt, F_S, INK2)
-        y += 40
-    return im
+    tx = x
+    if mark is not None:
+        d.rectangle([x, y + 11, x + 14, y + 25], fill=mark)
+        tx = x + 26
+    put(im, (tx, y), left, 28, color)
+    if right:
+        put(im, (x + w, y), right, 28, INK3, align="right")
 
 
 def section_card(num, title, sub):
     im = canvas()
     d = ImageDraw.Draw(im)
-    ctext(d, H // 2 - 90, num, font(30), INK3)
-    ctext(d, H // 2 - 45, title, font(58, True))
-    ctext(d, H // 2 + 40, sub, F_M, INK2)
+    x, y = 200, H // 2 - 130
+    put(im, (x, y), num, 44, INK3, True)
+    put(im, (x, y + 96), title, 80, INK, True)
+    put(im, (x, y + 204), sub, 34, INK2)
     return im
 
 
-def arrow(d, a, b, fill=INK2, w=3):
+def arrow(d, a, b, fill=INK2, w=3, head=16):
     d.line([a, b], fill=fill, width=w)
     ang = math.atan2(b[1] - a[1], b[0] - a[0])
-    p = [b, (b[0] - 16 * math.cos(ang - 0.4), b[1] - 16 * math.sin(ang - 0.4)),
-         (b[0] - 16 * math.cos(ang + 0.4), b[1] - 16 * math.sin(ang + 0.4))]
+    p = [b, (b[0] - head * math.cos(ang - 0.38), b[1] - head * math.sin(ang - 0.38)),
+         (b[0] - head * math.cos(ang + 0.38), b[1] - head * math.sin(ang + 0.38))]
     d.polygon(p, fill=fill)
 
 
-def block(d, x, y, w, h, title, lines, edge=INK3):
-    d.rounded_rectangle([x, y, x + w, y + h], radius=14, fill=PANEL, outline=edge, width=2)
-    d.text((x + 22, y + 16), title, font=font(30, True), fill=INK)
-    for i, ln in enumerate(lines):
-        d.text((x + 22, y + 62 + 36 * i), ln, font=F_S, fill=INK2)
-
-
-def method_card():
-    im = canvas()
+def leader(im, p, q, txt, a, px=27, color=INK):
+    """Callout: dot at p, line to q, text after q (fades in with a)."""
+    if a <= 0:
+        return
     d = ImageDraw.Draw(im)
-    header(d, "Method", "Hierarchical policy, trained in simulation and frozen",
-           "Observations only of what the robot can measure: box and goal poses relative to the robot, its velocity")
-    block(d, 70, 240, 470, 190, "Box perception", ["RealSense RGB, AprilTags on the lid", "box pose (x, y, yaw), visibility flag",
-                                                   "out of view: last pose + odometry"], BOX)
-    block(d, 70, 470, 470, 190, "Robot pose", ["Livox Mid-360 LiDAR", "FAST-LIO2 odometry", "(goal set in the start frame)"], BLUE)
-    block(d, 70, 700, 470, 150, "Goal", ["2D position and heading", "(next: read from a sign)"], GREEN)
-    block(d, 700, 420, 440, 230, "Push policy", ["RL (PPO), 10 Hz", "MLP, observation history", "trained in Isaac Lab"], INK2)
-    block(d, 1300, 420, 520, 230, "Locomotion policy", ["RL (PPO), 50 Hz, frozen", "joint position targets", "PD on the motors (Go2 EDU)"], INK2)
-    for y in (335, 565, 775):
-        arrow(d, (540, y), (700, 535 + (y - 565) * 0.25))
-    arrow(d, (1140, 535), (1300, 535))
-    d.text((1150, 470), "(vx, vy, ωz,", font=F_XS, fill=INK)
-    d.text((1150, 560), " h, pitch)", font=F_XS, fill=INK)
-    d.text((700, 700), "Pushes with the head (no tool on the robot); reward on box progress, keeping the box",
-           font=F_S, fill=INK2)
-    d.text((700, 740), "in front of the head; penalties for touching it with trunk or legs and for jerky commands.",
-           font=F_S, fill=INK2)
-    d.text((700, 800), "Randomized: box size 15–60 cm, mass up to 5 kg, friction, CoM; sensor noise, delay, field of view.",
-           font=F_S, fill=INK2)
-    return im
+    c = mix(color, a)
+    end = (p[0] + (q[0] - p[0]) * ease(a * 1.5), p[1] + (q[1] - p[1]) * ease(a * 1.5))
+    d.ellipse([p[0] - 7, p[1] - 7, p[0] + 7, p[1] + 7], outline=c, width=3, fill=BG)
+    d.line([p, end], fill=c, width=2)
+    right = q[0] >= p[0]
+    tw = width(txt, px)
+    bx = q[0] + 10 if right else q[0] - 10 - tw - 24
+    d.rectangle([bx, q[1] - px * 0.75, bx + tw + 24, q[1] + px * 0.75], fill=mix((255, 255, 255), 1), outline=c, width=2)
+    put(im, (bx + 12, q[1] - px * 0.62), txt, px, color, alpha=ease(a * 1.3 - 0.3))
 
 
-# ----------------------------------------------------------------------------------------------- real-run top view
+# ----------------------------------------------------------------------------------------------- real-run data
+RUNS = [
+    dict(video="videos_raw/WhatsApp Video 2026-12-08 at 12.23.30 AM.mp4", log="logs/real/E_lidar/run6", T_PUSH=20.6,
+         cue="run6", kicker=r"Real robot $\cdot$ trial 6 of 7 in a row",
+         note="tethered (Ethernet) for logging"),
+    dict(video="videos_raw/WhatsApp Video 2026-12-08 at 12.21.49 AM.mp4", log="logs/real/E_lidar/run7", T_PUSH=11.2,
+         cue="run7", kicker=r"Real robot $\cdot$ trial 7 of 7 in a row",
+         note="untethered: everything on the onboard Jetson"),
+    dict(video="videos_raw/WhatsApp Video 2026-12-08 at 11.10.31 PM.mp4", log="logs/real/H_hoy/X_video/run3", T_PUSH=13.3,
+         cue="run8", kicker=r"Real robot $\cdot$ onboard camera recorded", camera="logs/real/H_hoy/X_video/camera",
+         note="untethered, onboard camera recorded"),
+]
+HOW = 2  # run replayed in the "how it works" scenes
+ISAAC_EPS, ISAAC_SPEED = (0, 1), 2.0  # episodes of the Isaac render shown, playback speed
+BOX_SIZE, GOAL, POS_TOL = 0.23, np.array([2.0, 0.0]), 0.10
+
+
+def read_camera(folder, t0, t1):
+    """Onboard frames (half resolution, gray) and tag corners with robot-clock time in [t0, t1]."""
+    tags = {}
+    with open(os.path.join(folder, "camera_tags.jsonl")) as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                break
+            tags[r["t"]] = r["tags"]
+    ts, frames = [], []
+    with open(os.path.join(folder, "camera.bin"), "rb") as f:
+        while True:
+            head = f.read(12)
+            if len(head) < 12:
+                break
+            t, n = struct.unpack("<dI", head)
+            data = f.read(n)
+            if len(data) < n or t > t1:
+                break
+            if t >= t0:
+                ts.append(t)
+                frames.append((Image.open(io.BytesIO(data)).convert("RGB"), tags.get(t, [])))
+    return np.array(ts), frames
+
+
 def load_run(r):
     ctl = np.load(r["log"] + ".npz", allow_pickle=True)
     p = np.load(r["log"] + ".push.npz", allow_pickle=True)
@@ -160,16 +252,42 @@ def load_run(r):
     res = str(p["result"])
     t_succ = float(re.search(r"success in ([\d.]+) s", res).group(1))
     e_est = float(re.search(r"estimated error ([\d.]+) cm", res).group(1))
-    r.update(t=p["t"], xy=p["odom_xy"], yaw=p["odom_yaw"], box=p["box_est"], seen=p["seen"], t_succ=t_succ, e_est=e_est,
-             rel={k: v - t_push for k, v in first.items()}, result=res)
+    lk = re.search(r"looks (\d+)", res)
+    r.update(t=p["t"], xy=p["odom_xy"], yaw=p["odom_yaw"], box=p["box_est"], seen=p["seen"], cmd=p["cmd"], t_succ=t_succ,
+             e_est=e_est, looks=int(lk.group(1)) if lk else None, rel={k: v - t_push for k, v in first.items()}, result=res,
+             ctl_t=t - t_push, q_des=ctl["q_des"])
     r["dist"] = np.linalg.norm(r["box"][:, :2] - GOAL, axis=1)
+    # after the push the log stops: integrate the commanded back-off (vx, vy, wz in the body frame) from the last pose
+    ct, cmd = r["ctl_t"], ctl["command"]
+    m = ct >= r["t"][-1]
+    if m.any():
+        x, y, yaw = float(r["xy"][-1][0]), float(r["xy"][-1][1]), float(r["yaw"][-1])
+        q = ctl["quat"]  # w, x, y, z
+        imu_yaw = np.unwrap(np.arctan2(2 * (q[:, 0] * q[:, 3] + q[:, 1] * q[:, 2]), 1 - 2 * (q[:, 2] ** 2 + q[:, 3] ** 2)))
+        k0 = int(np.flatnonzero(m)[0])
+        pt, pxy, pyaw = [], [], []
+        for k in np.flatnonzero(m):
+            dt = ct[k] - (pt[-1] if pt else r["t"][-1])
+            yaw = r["yaw"][-1] + imu_yaw[k] - imu_yaw[k0]
+            vx, vy, wz = cmd[k, :3]
+            x += (vx * math.cos(yaw) - vy * math.sin(yaw)) * dt
+            y += (vx * math.sin(yaw) + vy * math.cos(yaw)) * dt
+            pt.append(ct[k]), pxy.append((x, y)), pyaw.append(yaw)
+        r["post_t"], r["post_xy"], r["post_yaw"] = np.array(pt), np.array(pxy), np.array(pyaw)
+    gf = os.path.splitext(r["video"])[0] + ".goal.json"  # goal footprint in the phone video (scripts/phone_goal.py)
+    if os.path.exists(gf):
+        r["goal_px"] = json.load(open(gf))["frames"]
+        r["pts"] = np.array(json.load(open(os.path.splitext(r["video"])[0] + ".pts.json")))
+    if r.get("camera"):
+        wall0 = float(p["wall"][0]) if "wall" in p else t_push
+        r["cam_t"], r["cam"] = read_camera(r["camera"], wall0 + r["rel"]["STAND"] - 2.0, wall0 + r["rel"]["LIE"] + 8.0)
+        r["cam_t"] = r["cam_t"] - wall0  # push time
     return r
 
 
 def state_at(r, tp):
-    """Logged state at push time tp (held between logged steps: the log pauses while looking)."""
-    i = int(np.clip(np.searchsorted(r["t"], tp, side="right") - 1, 0, len(r["t"]) - 1))
-    return i
+    """Index of the logged step at push time tp (held between logged steps: the log pauses while looking)."""
+    return int(np.clip(np.searchsorted(r["t"], tp, side="right") - 1, 0, len(r["t"]) - 1))
 
 
 def phase(r, tp):
@@ -181,134 +299,742 @@ def phase(r, tp):
     if tp < r["t_succ"]:
         i = state_at(r, tp)
         if tp - r["t"][i] > 0.35:
-            return "Checking: backs off to re-read the box tag", LBLUE
-        return "Pushing (policy)", INK
+            return "Checking: backs off to read the box tag again", ACC
+        return "Pushing (policy in control)", INK
     if tp < rel["LIE"]:
-        return "Goal reached: backs off", GREEN
+        return "Goal reached: backs off", GOAL_C
     return "Lying down", INK2
 
 
-PX = 170.0  # pixels per metre in the top view
+def panel_title(im, x, y, txt):
+    put(im, (x, y), upper(txt), 19, INK2, True)
 
 
-def topview(r, tp, w=432, h=470):
-    """Top view, forward up: robot path (LiDAR), box estimate (AprilTag), goal with its tolerance."""
-    im = Image.new("RGB", (w, h), PANEL)
+def pose_at(r, tp):
+    """Robot (x, y, yaw), box (x, y, yaw) and flags at push time tp, interpolated between logged steps so the top
+    view moves at the video rate. While the log pauses (look-back) the last pose is held (stale); after the push the
+    robot pose comes from the commanded back-off (estimated)."""
+    t = r["t"]
+    if tp < 0:
+        return (0.0, 0.0, 0.0), tuple(r["box"][0]), False, False
+    if tp > t[-1] and "post_t" in r:
+        j = int(np.clip(np.searchsorted(r["post_t"], tp), 0, len(r["post_t"]) - 1))
+        return (*r["post_xy"][j], r["post_yaw"][j]), tuple(r["box"][-1]), False, True
+    i = state_at(r, tp)
+    stale = tp < r["t_succ"] and tp - t[i] > 0.35
+    if i + 1 < len(t) and t[i + 1] - t[i] < 0.35 and not stale:
+        a = (tp - t[i]) / (t[i + 1] - t[i])
+        xy = (1 - a) * r["xy"][i] + a * r["xy"][i + 1]
+        dyaw = (r["yaw"][i + 1] - r["yaw"][i] + math.pi) % (2 * math.pi) - math.pi
+        b0, b1 = r["box"][i], r["box"][i + 1]
+        dby = (b1[2] - b0[2] + math.pi) % (2 * math.pi) - math.pi
+        box = (b0[0] + a * (b1[0] - b0[0]), b0[1] + a * (b1[1] - b0[1]), b0[2] + a * dby)
+        return (xy[0], xy[1], r["yaw"][i] + a * dyaw), box, stale, False
+    return (*r["xy"][i], float(r["yaw"][i])), tuple(r["box"][i]), stale, False
+
+
+SS = 3  # supersampling of the drawn panels
+
+
+def topview(r, tp, w, h, box=True, robot=True):
+    """Top view, forward up: robot path (LiDAR), box estimate (AprilTag), goal pose (square with the desired heading).
+    Drawn at SS x the size and scaled down, for smooth lines."""
+    S = SS
+    im = Image.new("RGB", (w * S, h * S), BG)
     d = ImageDraw.Draw(im)
-    ox, oy = w / 2, h - 50  # world origin (robot at the start of the push)
+    px = (h - 24) / 2.9 * S  # pixels per metre: -0.3 .. 2.6 m
+    ox, oy = w * S / 2, (h - 12) * S - 0.3 * px
 
     def P(x, y):
-        return (ox - PX * y, oy - PX * x)
+        return (ox - px * y, oy - px * x)
 
     for gx in np.arange(0.0, 2.51, 0.5):
-        d.line([P(gx, 1.2), P(gx, -1.2)], fill=(42, 47, 60), width=1)
-        if gx == int(gx):
-            d.text((8, P(gx, 0)[1] - 26), f"{gx:.0f} m", font=F_XS, fill=INK3)
-    for gy in np.arange(-1.0, 1.01, 0.5):
-        d.line([P(-0.3, gy), P(2.6, gy)], fill=(42, 47, 60), width=1)
+        d.line([P(gx, w * S / 2 / px), P(gx, -w * S / 2 / px)], fill=GRID, width=S)
+    for gy in np.arange(-2.0, 2.01, 0.5):
+        d.line([P(-0.4, gy), P(2.7, gy)], fill=GRID, width=S)
+    for gx in (0.0, 1.0, 2.0):
+        y = P(gx, 0)[1] - 30 * S
+        d.rectangle([4 * S, y + 4 * S, (14 + width(f"${gx:.0f}$ m", 22)) * S, y + 28 * S], fill=BG)
+        put(im, (8 * S, y + 0.3 * 22 * S), f"${gx:.0f}$ m", 22 * S, INK3)
 
-    def square(cx, cy, yaw, s, **kw):
+    def square(cx, cy, yaw, sz, **kw):
         c, sn = math.cos(yaw), math.sin(yaw)
-        pts = [(cx + c * a - sn * b, cy + sn * a + c * b) for a, b in ((s, s), (-s, s), (-s, -s), (s, -s))]
+        pts = [(cx + c * a - sn * b, cy + sn * a + c * b) for a, b in ((sz, sz), (-sz, sz), (-sz, -sz), (sz, -sz))]
         d.polygon([P(*q) for q in pts], **kw)
 
-    gx, gy = P(*GOAL)
-    rr = PX * POS_TOL
-    d.ellipse([gx - rr, gy - rr, gx + rr, gy + rr], outline=GREEN, width=3)
-    square(GOAL[0], GOAL[1], 0.0, BOX_SIZE / 2, outline=GREEN, width=2)
+    # goal: the box pose wanted at the end, with a tick on the side that must face forward
+    square(GOAL[0], GOAL[1], 0.0, BOX_SIZE / 2, outline=GOAL_C, width=3 * S)
+    d.line([P(GOAL[0] + BOX_SIZE / 2, GOAL[1]), P(GOAL[0] + BOX_SIZE / 2 + 0.08, GOAL[1])], fill=GOAL_C, width=3 * S)
+    (x, y, yaw), (bx, by, byaw), stale, est = pose_at(r, tp)
     i = state_at(r, tp)
-    k = i + 1 if tp >= 0 else 1
-    path = [P(*q) for q in r["xy"][:k]]
-    if len(path) > 1:
-        d.line(path, fill=BLUE, width=3, joint="curve")
-    bx, by, byaw = r["box"][i]
-    seen_recent = tp >= 0 and bool(r["seen"][max(0, i - 2):i + 1].any()) and tp - r["t"][i] < 0.35
-    square(bx, by, byaw, BOX_SIZE / 2, fill=BOX if seen_recent else (92, 84, 72), outline=BOX, width=2)
-    x, y = r["xy"][i] if tp >= 0 else (0.0, 0.0)
-    yaw = float(r["yaw"][i]) if tp >= 0 else 0.0
-    c, sn = math.cos(yaw), math.sin(yaw)
-    body = [(0.28, 0.12), (-0.30, 0.12), (-0.30, -0.12), (0.28, -0.12)]
-    stale = tp >= 0 and tp - r["t"][i] > 0.35  # the log pauses while looking: last logged pose, hollow
-    d.polygon([P(x + c * a - sn * b, y + sn * a + c * b) for a, b in body], fill=None if stale else (50, 70, 104),
-              outline=INK3 if stale else BLUE, width=2)
-    hx, hy = x + c * 0.28, y + sn * 0.28
-    d.polygon([P(hx + c * a - sn * b, hy + sn * a + c * b) for a, b in ((0.06, 0.0), (0.0, 0.06), (0.0, -0.06))],
-              fill=INK3 if stale else LBLUE)
-    if stale:
-        d.text((10, h - 34), "Robot pose not logged while it backs off", font=F_XS, fill=INK3)
-    return im
+    if tp >= 0:
+        path = [P(*q) for q in r["xy"][:i + 1]] + ([] if stale or est else [P(x, y)])
+        if len(path) > 1:
+            d.line(path, fill=ACC, width=3 * S, joint="curve")
+        if est:
+            m = r["post_t"] <= tp
+            post = [P(*q) for q in r["post_xy"][m]]
+            for k in range(0, len(post) - 1, 4):  # dashed: estimated from the commands
+                d.line(post[k:k + 3], fill=ACC_L, width=3 * S)
+    if box:
+        seen_recent = tp >= 0 and bool(r["seen"][max(0, i - 2):i + 1].any()) and (not stale or tp >= r["t_succ"])
+        square(bx, by, byaw, BOX_SIZE / 2, fill=BOX_F if seen_recent else BOX_D, outline=BOX_E, width=2 * S)
+    if robot:
+        c, sn = math.cos(yaw), math.sin(yaw)
+        body = [(0.28, 0.12), (-0.30, 0.12), (-0.30, -0.12), (0.28, -0.12)]
+        hollow = stale or est
+        d.polygon([P(x + c * a - sn * b, y + sn * a + c * b) for a, b in body], fill=None if hollow else ACC_L,
+                  outline=INK3 if stale else ACC, width=2 * S)
+        hx, hy = x + c * 0.28, y + sn * 0.28
+        d.polygon([P(hx + c * a - sn * b, hy + sn * a + c * b) for a, b in ((0.07, 0.0), (0.0, 0.07), (0.0, -0.07))],
+                  fill=INK3 if stale else ACC)
+        note = "Pose not logged while backing off" if stale else ("After the goal: pose from the commands" if est else None)
+        if note:
+            put(im, (8 * S, (h - 34) * S + 0.3 * 22 * S), note, 22 * S, INK3)
+    d.rectangle([0, 0, w * S - 1, h * S - 1], outline=RULE, width=S)
+    return im.resize((w, h), Image.LANCZOS)
 
 
-def legend(w=432, h=112):
-    im = Image.new("RGB", (w, h), PANEL)
+def legend(im, x, y):
     d = ImageDraw.Draw(im)
-    d.line([(20, 20), (56, 20)], fill=BLUE, width=4)
-    d.text((70, 6), "Robot (LiDAR odometry)", font=F_XS, fill=INK2)
-    d.rectangle([28, 44, 48, 64], fill=BOX)
-    d.text((70, 40), "Box (AprilTag; dark: estimated)", font=F_XS, fill=INK2)
-    d.ellipse([28, 80, 48, 100], outline=GREEN, width=3)
-    d.text((70, 74), f"Goal (±{100 * POS_TOL:.0f} cm)", font=F_XS, fill=INK2)
-    return im
+    d.line([(x, y + 15), (x + 30, y + 15)], fill=ACC, width=4)
+    put(im, (x + 42, y), "Robot path (LiDAR)", 24, INK2)
+    d.rectangle([x + 6, y + 40, x + 24, y + 58], fill=BOX_F, outline=BOX_E, width=2)
+    put(im, (x + 42, y + 34), "Box (AprilTag; light: estimated)", 24, INK2)
+    d.rectangle([x + 6, y + 74, x + 24, y + 92], outline=GOAL_C, width=2)
+    put(im, (x + 42, y + 68), rf"Goal pose (within ${100 * POS_TOL:.0f}$ cm)", 24, INK2)
 
 
-def dist_plot(r, tp, w=432, h=150):
-    im = Image.new("RGB", (w, h), PANEL)
+def dist_plot(r, tp, w, h):
+    """Box-goal distance against time, drawn at SS x and scaled down."""
+    S = SS
+    im = Image.new("RGB", (w * S, h * S), BG)
     d = ImageDraw.Draw(im)
     T, D = max(16.0, r["t_succ"] + 1.0), 2.0
-    x0, x1, y0, y1 = 58, w - 18, 18, h - 34
+    x0, x1, y0, y1 = 50 * S, (w - 8) * S, 10 * S, (h - 32) * S
 
     def P(t, v):
         return (x0 + (x1 - x0) * t / T, y1 - (y1 - y0) * min(v, D) / D)
 
-    d.rectangle([x0, y0, x1, y1], outline=INK3, width=1)
     for v in (0.5, 1.0, 1.5):
-        d.line([P(0, v), P(T, v)], fill=(40, 45, 57))
-    d.line([P(0, POS_TOL), P(T, POS_TOL)], fill=GREEN, width=1)
-    d.text((8, y0 - 6), "2 m", font=F_XS, fill=INK3)
-    d.text((8, y1 - 18), "0", font=F_XS, fill=INK3)
-    d.text((x0, y1 + 4), "Box–goal distance vs. time (s)", font=F_XS, fill=INK3)
+        d.line([P(0, v), P(T, v)], fill=GRID, width=S)
+    d.rectangle([x0, y0, x1, y1], outline=INK3, width=S)
+    d.line([P(0, POS_TOL), P(T, POS_TOL)], fill=GOAL_C, width=S)
+    o = 0.3 * 21 * S
+    put(im, (x0 - 6 * S, y0 - 8 * S + o), "$2$ m", 21 * S, INK3, align="right")
+    put(im, (x0 - 6 * S, y1 - 16 * S + o), "$0$", 21 * S, INK3, align="right")
+    put(im, (x0, y1 + 3 * S + o), "$0$", 21 * S, INK3)
+    put(im, (x1, y1 + 3 * S + o), f"${T:.0f}$ s", 21 * S, INK3, align="right")
     if tp > 0:
         m = r["t"] <= tp
-        pts = [P(t, v) for t, v in zip(r["t"][m], r["dist"][m])]
+        tt, dd = list(r["t"][m]), list(r["dist"][m])
+        if tp < r["t"][-1] and len(tt):  # reach the current time smoothly
+            tt.append(tp), dd.append(float(np.interp(tp, r["t"], r["dist"])))
+        pts = [P(t, v) for t, v in zip(tt, dd)]
         if len(pts) > 1:
-            d.line(pts, fill=INK, width=3)
+            d.line(pts, fill=INK, width=3 * S, joint="curve")
         cx = P(min(tp, T), 0)[0]
-        d.line([(cx, y0), (cx, y1)], fill=INK3)
-    return im
+        d.line([(cx, y0), (cx, y1)], fill=INK3, width=S)
+    return im.resize((w, h), Image.LANCZOS)
 
 
-def real_frame(r, src, tv, speed, idx, n):
+def camera_inset(r, tp, w, draw_tags=1.0):
+    """Onboard RealSense frame closest to push time tp, with the detected tag outlines (partly drawn if draw_tags < 1)."""
+    k = int(np.clip(np.searchsorted(r["cam_t"], tp, side="right") - 1, 0, len(r["cam_t"]) - 1))
+    frame, tags = r["cam"][k]
+    s = w / frame.width
+    im = frame.resize((w, round(frame.height * s)), Image.LANCZOS)
+    d = ImageDraw.Draw(im)
+    for tg in tags:
+        c = [(x / 2 * s, y / 2 * s) for x, y in tg["c"]]  # corners recorded at full resolution
+        c = c + c[:1]
+        n = draw_tags * 4
+        pts = [c[0]]
+        for j in range(4):
+            f = min(max(n - j, 0.0), 1.0)
+            if f <= 0:
+                break
+            pts.append((c[j][0] + (c[j + 1][0] - c[j][0]) * f, c[j][1] + (c[j + 1][1] - c[j][1]) * f))
+        if len(pts) > 1:
+            d.line(pts, fill=(60, 140, 255), width=3, joint="curve")
+    return im, len(tags)
+
+
+def draw_goal(r, src, tv):
+    """Goal footprint on the floor of the phone video (projected with the box tags, tracked as the phone moves)."""
+    if "goal_px" not in r:
+        return src
+    k = int(np.clip(np.searchsorted(r["pts"], tv - 1e-3), 0, len(r["pts"]) - 1))
+    poly = r["goal_px"][k]
+    if poly is None:
+        return src
+    S = 2
+    base = src.convert("RGBA")
+    ov = Image.new("RGBA", (base.width * S, base.height * S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    pp = [(x * S, y * S) for x, y in poly]
+    d.polygon(pp, fill=GOAL_C + (70,))
+    d.line(pp + pp[:1], fill=GOAL_C + (255,), width=3 * S, joint="curve")
+    ov = ov.resize(base.size, Image.LANCZOS)
+    out = Image.alpha_composite(base, ov).convert("RGB")
+    lx = max(x for x, _ in poly) + 10
+    ly = min(y for _, y in poly) - 4
+    if 0 < lx < out.width - 60 and 0 < ly < out.height:
+        ImageDraw.Draw(out).rectangle([lx - 5, ly - 5, lx + width("Goal", 22, True) + 1, ly + 25], fill=BG)
+        put(out, (lx, ly), "Goal", 22, GOAL_C, True)
+    return out
+
+
+def real_frame(r, src, tv, speed):
     tp = tv - r["T_PUSH"]
+    src = draw_goal(r, src, tv)
     im = canvas()
     d = ImageDraw.Draw(im)
-    header(d, f"Real robot · trial {r['trial']} of 7 (consecutive)", "Unitree Go2 EDU pushes a cardboard box 2 m with its head",
-           f"Box 23 × 23 × 9 cm · goal 2.0 m ahead of the start pose · {r['note']}")
-    vid, (vx, vy) = fit(src, (40, 160, 1408, 800))
+    header(im, r["kicker"], "The Go2 pushes a cardboard box 2 m with its head",
+           rf"Box $23\times23\times9$ cm $\cdot$ goal $2.0$ m ahead of the start pose $\cdot$ {r['note']}")
+    RX = 1400
+    RW = W - MX - RX  # right column
+    vid, (vx, vy) = fit(src, (MX, 200, RX - 40 - MX, 760), sharpen=True)
+    vy = 200
     im.paste(vid, (vx, vy))
-    badge(d, vx + vid.width - 16, vy + 16, f"{speed:g}×")
     txt, col = phase(r, tp)
-    d.rounded_rectangle([vx + 16, vy + 16, vx + 30 + d.textlength(txt, font=F_S) + 14, vy + 58], radius=8, fill=PANEL)
-    d.text((vx + 30, vy + 21), txt, font=F_S, fill=col)
-    d.rectangle([1472, vy, 1903, vy + 76], fill=PANEL)
-    d.text((1490, vy + 6), f"t = {min(max(0.0, tp), r['t_succ']):.1f} s", font=F_M, fill=INK)
-    d.text((1490, vy + 44), "Top view from the robot logs", font=F_XS, fill=INK3)
-    im.paste(topview(r, tp), (1472, vy + 76))
-    im.paste(legend(), (1472, vy + 76 + 470))
-    im.paste(dist_plot(r, tp, h=vy + vid.height - (vy + 76 + 470 + 112) - 0), (1472, vy + 76 + 470 + 112))
+    right = rf"${speed:g}\times$ speed"
+    if "cam" in r:  # picture-in-picture, top right of the phone video (the wall is there)
+        ci, n = camera_inset(r, tp, 420)
+        ix, iy = vx + vid.width - ci.width - 20, vy + 20
+        d.rectangle([ix - 3, iy - 3, ix + ci.width + 2, iy + ci.height + 2], fill=BG)
+        im.paste(ci, (ix, iy))
+        right = rf"Inset: robot camera, ${n}$ tag{'' if n == 1 else 's'} detected $\cdot$ " + right
+    label_under(im, vx, vy + vid.height + 14, vid.width, txt, right, col, mark=col)
+    bottom = vy + vid.height
+    tt = max(0.0, tp)
+    put(im, (RX, vy - 10), rf"$t = {tt:.1f}$ s", 38, INK, True)
+    y = vy + 48
+    dh = 120  # distance plot
+    th = bottom - (y + 28) - 104 - (26 + dh) - 16  # top view fills the rest
+    panel_title(im, RX, y, "Top view from the robot logs")
+    im.paste(topview(r, tp, RW, th), (RX, y + 28))
+    y += 28 + th + 12
+    legend(im, RX, y)
+    y += 104
+    panel_title(im, RX, y, "Box to goal distance")
+    im.paste(dist_plot(r, tp, RW, bottom - (y + 26)), (RX, y + 26))
     if tp >= r["t_succ"]:
-        d.text((40, 990), f"Success in {r['t_succ']:.1f} s · estimated final error {r['e_est']:.1f} cm (box tag, LiDAR pose) ·"
-               " 1 look-back to re-read the box tag", font=F_S, fill=INK2)
+        lk = r["looks"]
+        extra = "" if lk is None else (" $\\cdot$ no look-backs" if lk == 0 else f" $\\cdot$ ${lk}$ look-back to read the tag again")
+        footer(im, rf"Success in ${r['t_succ']:.1f}$ s $\cdot$ estimated final error ${r['e_est']:.1f}$ cm (box tag, LiDAR pose){extra}")
     return im
 
 
-# ----------------------------------------------------------------------------------------------- sections
+# ----------------------------------------------------------------------------------------------- "how it works" scenes
+PHOTO_T = 12.5  # phone-video second of the photo (robot standing behind the box)
+PHOTO_PTS = dict(cam=(404, 246), box=(560, 352), lidar=(350, 186))  # points in the 848 x 478 frame
+
+
+def how_task(s, D, r, photo):
+    im = canvas()
+    header(im, r"How it works $\cdot$ 1 of 4", "The task: push a box to a goal, using only the head")
+    ph, (px, py) = fit(photo, (MX, 200, 1100, 640), sharpen=True)
+    py = 200
+    im.paste(ph, (px, py))
+    k = ph.width / photo.width
+    P = {n: (px + x * k, py + y * k) for n, (x, y) in PHOTO_PTS.items()}
+    leader(im, P["box"], (P["box"][0] - 60, P["box"][1] + 150), r"Cardboard box, $23\times23\times9$ cm, stones inside",
+           (s - 1.0) / 1.0)
+    leader(im, P["cam"], (P["cam"][0] + 140, P["cam"][1] - 170), "Camera on the head", (s - 2.2) / 1.0)
+    a = ease((s - 3.4) / 1.0)
+    if a > 0:
+        d = ImageDraw.Draw(im)
+        b0 = (P["box"][0] + 70, P["box"][1] - 30)
+        b1 = (b0[0] + (px + ph.width - 30 - b0[0]) * a, b0[1] - 40 * a)
+        arrow(d, b0, b1, fill=GOAL_C, w=5, head=22)
+        put(im, (b1[0], b1[1] - 52), r"goal, $2$ m ahead", 30, GOAL_C, True, align="right", alpha=a)
+    # right: the same push from above, replayed from the logs
+    RX, RW = 1250, W - MX - 1250
+    a = ease((s - 0.5) / 0.8)
+    panel_title(im, RX, 200, "The same push, from above")
+    tp = r["t_succ"] * ease((s - 4.0) / max(1.0, D - 5.5))
+    paste_a(im, topview(r, tp, RW, 600), (RX, 232), a)
+    put(im, (RX + RW, 196), rf"$t = {tp:.1f}$ s", 30, INK, True, align="right", alpha=a)
+    put(im, (MX, 870), "The box slides and turns, and it vanishes from the camera right when the head reaches it.", 30, INK2,
+        alpha=ease((s - 4.5) / 0.8))
+    return im
+
+
+def how_sense(s, D, r):
+    im = canvas()
+    header(im, r"How it works $\cdot$ 2 of 4", "What the robot measures, and what it remembers")
+    cw, gap, y0 = 540, 66, 220
+    xs = [MX + i * (cw + gap) for i in range(3)]
+    t1, t2, t3 = 0.4, D * 0.30, D * 0.58
+    d = ImageDraw.Draw(im)
+    # 1. camera: tags light up one corner at a time
+    a = ease((s - t1) / 0.7)
+    if a > 0:
+        put(im, (xs[0], y0), "1", 40, mix(ACC, a), True)
+        put(im, (xs[0] + 40, y0 + 6), "Camera on the head", 32, INK, True, alpha=a)
+        ci, n = camera_inset(r, 0.3, cw, draw_tags=ease((s - t1 - 0.8) / 1.5))
+        paste_a(im, ci, (xs[0], y0 + 64), a)
+        put(im, (xs[0], y0 + 90 + ci.height), "AprilTags on the lid give the box pose", 27, INK2, alpha=a)
+        put(im, (xs[0], y0 + 132 + ci.height), r"$(x_b,\ y_b,\ \psi_b)$ relative to the robot", 30, INK, alpha=a)
+    # 2. LiDAR: the path draws itself
+    a = ease((s - t2) / 0.7)
+    if a > 0:
+        put(im, (xs[1], y0), "2", 40, mix(ACC, a), True)
+        put(im, (xs[1] + 40, y0 + 6), "LiDAR on the back", 32, INK, True, alpha=a)
+        tp = r["t_succ"] * ease((s - t2 - 0.5) / 3.0)
+        paste_a(im, topview(r, tp, cw, 304, box=False), (xs[1], y0 + 64), a)
+        put(im, (xs[1], y0 + 394), "Odometry gives the robot pose", 27, INK2, alpha=a)
+        put(im, (xs[1], y0 + 436), r"$(x,\ y,\ \psi)$ in the start frame", 30, INK, alpha=a)
+    # 3. memory: the box is often out of view
+    a = ease((s - t3) / 0.7)
+    if a > 0:
+        put(im, (xs[2], y0), "3", 40, mix(ACC, a), True)
+        put(im, (xs[2] + 40, y0 + 6), "Memory", 32, INK, True, alpha=a)
+        ci, _ = camera_inset(r, 2.4, cw)
+        paste_a(im, ci, (xs[2], y0 + 64), a)
+        put(im, (xs[2] + 14, y0 + 74), "box under the head: no tags", 24, BG, True, alpha=a)
+        # seen / not seen strip over the push
+        sy, sh = y0 + 430, 34
+        T = r["t_succ"]
+        prog = ease((s - t3 - 0.5) / 2.5)
+        for j in range(len(r["t"]) - 1):
+            if r["t"][j] > T * prog:
+                break
+            x0 = xs[2] + cw * r["t"][j] / T
+            x1 = xs[2] + cw * min(r["t"][j + 1], T) / T
+            d.rectangle([x0, sy, max(x0 + 1, x1 - 1), sy + sh], fill=ACC if r["seen"][j] else (225, 225, 225))
+        d.rectangle([xs[2], sy, xs[2] + cw, sy + sh], outline=mix(INK3, a), width=1)
+        frac = 100 * float(np.mean(r["seen"][r["t"] < T]))
+        put(im, (xs[2], sy + sh + 10), rf"Box seen in ${frac:.0f}\%$ of the policy steps", 27, INK2, alpha=a)
+        put(im, (xs[2], sy + sh + 50), "Out of view: last estimate + odometry", 27, INK2,
+            alpha=ease((s - t3 - 2.0) / 0.8))
+        d.rectangle([xs[2], sy - 30, xs[2] + 16, sy - 14], fill=mix(ACC, a))
+        put(im, (xs[2] + 24, sy - 38), "seen", 22, INK2, alpha=a)
+        d.rectangle([xs[2] + 96, sy - 30, xs[2] + 112, sy - 14], fill=mix((225, 225, 225), a), outline=mix(INK3, a))
+        put(im, (xs[2] + 120, sy - 38), "not seen", 22, INK2, alpha=a)
+    return im
+
+
+def plot_strip(im, x, y, w, h, t, v, tnow, T, lim, label, color):
+    d = ImageDraw.Draw(im)
+    d.rectangle([x, y, x + w, y + h], outline=RULE, width=1)
+    zy = y + h / 2
+    d.line([(x, zy), (x + w, zy)], fill=GRID)
+    m = t <= tnow
+    pts = [(x + w * ti / T, zy - (h / 2 - 4) * np.clip(vi / lim, -1, 1)) for ti, vi in zip(t[m], v[m])]
+    if len(pts) > 1:
+        d.line(pts, fill=color, width=3)
+    put(im, (x - 12, y + h / 2 - 14), label, 30, INK, align="right")
+
+
+def how_policies(s, D, r, frames):
+    im = canvas()
+    d = ImageDraw.Draw(im)
+    header(im, r"How it works $\cdot$ 3 of 4", "Two learned policies: one decides where to go, the other walks")
+    T = r["t_succ"]
+    tp = T * ((s - 1.0) / max(1.0, D - 2.0)) % T if s > 1.0 else 0.0
+    by, bh = 230, 170
+    blocks = [(MX, 300, "Measurements", [r"box $(x_b, y_b, \psi_b)$", r"goal, robot velocity"], INK3),
+              (MX + 410, 380, "Push policy", ["decides how the body moves", r"$10$ Hz"], ACC),
+              (MX + 900, 380, "Locomotion policy", ["turns that into steps", r"$50$ Hz, frozen"], ACC),
+              (MX + 1390, 338, "Motors", [r"PD control, $12$ joints", "targets become torques"], INK3)]
+    appear = [0.3, 1.0, 1.7, 2.4]
+    for (x, w, title, lines, col), t0 in zip(blocks, appear):
+        a = ease((s - t0) / 0.6)
+        if a <= 0:
+            continue
+        d.rectangle([x, by, x + w, by + bh], fill=mix(ACC_BG if col == ACC else (247, 247, 247), a), outline=mix(col, a), width=2)
+        put(im, (x + 22, by + 18), title, 32, INK, True, alpha=a)
+        for j, ln in enumerate(lines):
+            put(im, (x + 22, by + 68 + 40 * j), ln, 27, INK2, alpha=a)
+    # arrows with pulses: one per decision, at the real ratio 10 : 50 Hz (slowed down 10x)
+    links = [(MX + 300, MX + 410, r"$\mathbf{o}_t$", 1.0, 1.0), (MX + 790, MX + 900, r"$\mathbf{c}_t$", 1.0, 1.7),
+             (MX + 1280, MX + 1390, r"$\mathbf{q}^\star$", 5.0, 2.4)]
+    ay = by + bh / 2
+    for x0, x1, lab, rate, t0 in links:
+        a = ease((s - t0) / 0.6)
+        if a <= 0:
+            continue
+        arrow(d, (x0 + 6, ay), (x1 - 4, ay), fill=mix(INK2, a), w=3)
+        put(im, ((x0 + x1) / 2, ay - 56), lab, 34, INK, align="center", alpha=a)
+        if s > t0 + 0.6:
+            for kq in range(int(rate) + 1):
+                f = ((s - t0) * rate + kq / max(rate, 1)) % 1.0 if rate > 1 else ((s - t0) * rate) % 1.0
+                cx = x0 + 6 + (x1 - x0 - 26) * f
+                d.ellipse([cx - 6, ay - 6, cx + 6, ay + 6], fill=ACC)
+                if rate <= 1:
+                    break
+    # the command vector, spelled out
+    a = ease((s - 3.2) / 0.8)
+    put(im, (MX + 410, 440), r"$\mathbf{c}_t = (v_x,\ v_y,\ \omega_z,\ h,\ \theta)$", 36, INK, alpha=a)
+    put(im, (MX + 410, 490), "forward and sideways speed, turning rate, body height and pitch", 26, INK2, alpha=a)
+    # live signals from the real run
+    a = ease((s - 4.2) / 0.8)
+    if a > 0:
+        py0 = 560
+        panel_title(im, MX + 410, py0, "Commands in the real push")
+        plot_strip(im, MX + 410, py0 + 30, 380, 120, r["t"], r["cmd"][:, 0], tp, T, 0.7, r"$v_x$", ACC)
+        plot_strip(im, MX + 410, py0 + 166, 380, 120, r["t"], r["cmd"][:, 2], tp, T, 1.0, r"$\omega_z$", ACC)
+        panel_title(im, MX + 900, py0, "Joint targets (12)")
+        j = int(np.clip(np.searchsorted(r["ctl_t"], tp), 0, len(r["ctl_t"]) - 1))
+        m = (r["ctl_t"] >= 0) & (r["ctl_t"] <= T)
+        q0 = r["q_des"][m].mean(0)
+        dq = r["q_des"][j] - q0
+        bx0, bw, bh2, cy = MX + 900, 380, 256, py0 + 30 + 128
+        d.rectangle([bx0, py0 + 30, bx0 + bw, py0 + 30 + bh2], outline=RULE, width=1)
+        d.line([(bx0, cy), (bx0 + bw, cy)], fill=GRID)
+        for q in range(12):
+            x = bx0 + 12 + q * (bw - 24) / 12
+            v = float(np.clip(dq[q] / 0.6, -1, 1)) * (bh2 / 2 - 8)
+            d.rectangle([x + 4, min(cy, cy - v), x + (bw - 24) / 12 - 4, max(cy, cy - v)], fill=ACC_L if q % 3 else ACC)
+        put(im, (bx0, py0 + 296), r"deviation from the mean pose (full scale $0.6$ rad)", 22, INK3)
+        # the robot itself, at the same instant
+        panel_title(im, MX + 1390, py0, rf"The robot at $t = {tp:.1f}\,\mathrm{{s}}$")
+        fr = min(frames, key=lambda f: abs(f[0] - (r["T_PUSH"] + tp)))[1]
+        ph, _ = fit(fr, (0, 0, 338, 400))
+        im.paste(ph, (MX + 1390, py0 + 30))
+    return im
+
+
+def how_sim(s, D, isaac):
+    im = canvas()
+    header(im, r"How it works $\cdot$ 4 of 4", "Learned by trial and error, in simulation")
+    f = isaac[int(s * 15) % len(isaac)]
+    vid, _ = fit(f, (MX, 200, 860, 484))
+    im.paste(vid, (MX, 200))
+    put(im, (MX, 700), r"Isaac Lab: thousands of robots in parallel, new box every episode", 26, INK2)
+    x = MX + 940
+    a = ease((s - 0.6) / 0.8)
+    put(im, (x, 210), "Reward", 32, INK, True, alpha=a)
+    put(im, (x, 262), r"$r = r_{\mathrm{progress}} + r_{\mathrm{head}} + r_{\mathrm{goal}}"
+                      r" - r_{\mathrm{contact}} - r_{\mathrm{jerk}}$", 40, INK, alpha=a)
+    terms = [("+", "the box gets closer to the goal", GOAL_C), ("+", "the box stays in front of the head", GOAL_C),
+             ("+", "bonus when it arrives", GOAL_C), ("−", "the trunk or legs touch the box", NEG),
+             ("−", "jerky commands", NEG)]
+    for j, (sg, txt, col) in enumerate(terms):
+        b = ease((s - 1.6 - 0.7 * j) / 0.6)
+        put(im, (x, 350 + 48 * j), "$+$" if sg == "+" else "$-$", 34, col, alpha=b)
+        put(im, (x + 40, 352 + 48 * j), txt, 29, INK2, alpha=b)
+    a = ease((s - 5.4) / 0.8)
+    put(im, (x, 630), "Randomized in every episode", 32, INK, True, alpha=a)
+    for j, ln in enumerate([r"box size $0.15$ to $0.60$ m, mass up to $5$ kg", "friction, center of mass",
+                            "camera field of view, sensor noise and delay"]):
+        put(im, (x, 680 + 42 * j), ln, 28, INK2, alpha=ease((s - 5.8 - 0.4 * j) / 0.6))
+    a = ease((s - D + 3.0) / 0.8)
+    if a > 0:
+        d = ImageDraw.Draw(im)
+        d.rectangle([MX, 860, W - MX, 940], fill=mix(ACC_BG, a), outline=mix(ACC, a), width=2)
+        put(im, (W / 2, 875), r"Then both policies are frozen and copied to the robot: no tuning on the hardware", 32,
+            ACC, True, align="center", alpha=a)
+    return im
+
+
+ROBOT_PHOTO, ROBOT_ZOOM = "medidas/IMG_20261207_223830.jpg", "medidas/IMG_20261207_223852.jpg"
+# callout points in the photo scaled to 1020 x 768
+THEORY = [  # (equation, what it says), revealed one by one
+    (r"$\mathbf{c}_t = \pi_\theta(\mathbf{o}_t)$", r"Push policy, $10$ Hz: a neural network maps what the robot measures to a body command"),
+    (r"$\mathbf{o}_t = (\hat{\mathbf{x}}_b,\ \nu_t,\ \mathbf{x}_g,\ \mathbf{v},\ \boldsymbol{\omega},\ \mathbf{g},\ \mathbf{c}_{t-5:t-1})$",
+     r"Box pose estimate and in-view flag, goal pose, body velocity, gravity, last commands"),
+    (r"$\hat{\mathbf{x}}_b \leftarrow \mathbf{T}(-\mathbf{v}\,\Delta t,\ -\omega_z \Delta t)\ \hat{\mathbf{x}}_b \quad \mathrm{if}\ \nu_t = 0$",
+     "Box out of view: its last pose is carried forward with the robot's own motion"),
+    (r"$\mathbf{q}^\star_t = \pi_{\mathrm{loco}}(\mathbf{s}_t,\ \mathbf{c}_t), \quad \boldsymbol{\tau} = K_p(\mathbf{q}^\star - \mathbf{q}) - K_d\,\dot{\mathbf{q}}$",
+     r"Locomotion policy, $50$ Hz: $12$ joint targets, turned into torques by a PD loop"),
+    (r"$J(\theta) = \mathrm{E}\left[\sum_t \gamma^t\, r_t\right] \ \rightarrow\ \max_\theta$",
+     "PPO over thousands of randomized worlds; the critic also sees the true box pose"),
+]
+LOOP = [("Push policy", r"$\pi_\theta$"), ("Locomotion", r"$\pi_{\mathrm{loco}}$"), ("Motors", "PD"),
+        ("Robot and box", "world"), ("Camera, LiDAR", "sensors")]
+LOOP_EDGES = [r"$\mathbf{c}_t$", r"$\mathbf{q}^\star$", r"$\boldsymbol{\tau}$", "", r"$\mathbf{o}_t$"]
+LOOP_FOR_ITEM = [0, 4, 4, 1, 0]  # block highlighted while each equation is new
+
+
+def theory_scene(s, D):
+    im = canvas()
+    d = ImageDraw.Draw(im)
+    header(im, r"How it works $\cdot$ the model", "What each network sees, and what it does")
+    n = len(THEORY)
+    t_item = [D * (0.04 + 0.86 * k / n) for k in range(n)]
+    y = 240
+    cur = 0
+    for k, (eq, txt) in enumerate(THEORY):
+        a = ease((s - t_item[k]) / 0.6)
+        if a > 0:
+            cur = k
+        put(im, (MX, y), eq, 40, mix(INK, a), alpha=a)
+        put(im, (MX, y + 62), txt, 26, mix(INK2, a), alpha=a)
+        y += 150
+    # the loop, on the right: blocks on a circle, the active one filled
+    cx, cy, R = 1500, 560, 250
+    pos = [(cx + R * math.sin(2 * math.pi * k / len(LOOP)), cy - R * math.cos(2 * math.pi * k / len(LOOP))) for k in range(len(LOOP))]
+    act = LOOP_FOR_ITEM[cur] if s >= t_item[0] else -1
+    for k, ((ax, ay), (bx, by)) in enumerate(zip(pos, pos[1:] + pos[:1])):
+        ang = math.atan2(by - ay, bx - ax)
+        p0 = (ax + 120 * math.cos(ang), ay + 50 * math.sin(ang))
+        p1 = (bx - 120 * math.cos(ang), by - 50 * math.sin(ang))
+        arrow(d, p0, p1, fill=INK3, w=3)
+        if LOOP_EDGES[k]:
+            mx_, my_ = (p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2
+            ox, oy = (mx_ - cx), (my_ - cy)
+            L = math.hypot(ox, oy) or 1
+            put(im, (mx_ + 34 * ox / L, my_ + 34 * oy / L - 12), LOOP_EDGES[k], 30, INK, align="center")
+    for k, ((x, y_), (name, sym)) in enumerate(zip(pos, LOOP)):
+        on = k == act
+        d.rectangle([x - 115, y_ - 46, x + 115, y_ + 46], fill=ACC_BG if on else BG, outline=ACC if on else RULE, width=3 if on else 2)
+        put(im, (x, y_ - 30), name, 26, INK, True, align="center")
+        put(im, (x, y_ + 6), sym, 26, INK2, align="center")
+    put(im, (cx, cy - 12), r"$10$ Hz loop", 24, INK3, align="center")
+    return im
+
+
+def map_panel(w, h, a_goal):
+    """LiDAR occupancy map of the room (Dec 8) with the robot where the map was made and a goal picked on it."""
+    S = SS
+    mp = np.load("logs/real/F_mapa/mapa1_map.npz")
+    res, occ, org = 0.04, mp["occ"], mp["origin"]
+    ii, jj = np.nonzero(occ)
+    xs, ys = org[0] + (ii + 0.5) * res, org[1] + (jj + 0.5) * res
+    im = Image.new("RGB", (w * S, h * S), BG)
+    d = ImageDraw.Draw(im)
+    x0, x1, y0, y1 = xs.min() - 0.2, xs.max() + 0.2, ys.min() - 0.2, ys.max() + 0.2
+    k = min(w * S / (x1 - x0), h * S / (y1 - y0))
+    ox, oy = (w * S - k * (x1 - x0)) / 2, (h * S - k * (y1 - y0)) / 2
+
+    def P(x, y):
+        return (ox + k * (x - x0), h * S - (oy + k * (y - y0)))
+
+    c = 0.5 * res * k
+    for x, y in zip(xs, ys):
+        px, py = P(x, y)
+        d.rectangle([px - c, py - c, px + c, py + c], fill=(70, 70, 70))
+    # robot where the map was made
+    px, py = P(0, 0)
+    d.ellipse([px - 7 * S, py - 7 * S, px + 7 * S, py + 7 * S], fill=ACC)
+    arrow(d, (px, py), P(0.4, 0.0), fill=ACC, w=4 * S, head=14 * S)
+    put(im, (px - 10 * S, py + 16 * S), "Robot", 22 * S, ACC)
+    # goal picked on the map: footprint, then the heading dragged out
+    if a_goal > 0:
+        gx, gy, hb = 1.2, 0.65, 0.115
+        col = mix(GOAL_C, min(1.0, a_goal * 2))
+        d.rectangle([*P(gx - hb, gy + hb), *P(gx + hb, gy - hb)], outline=col, width=4 * S)
+        ah = min(1.0, max(0.0, a_goal * 2 - 1))
+        if ah > 0:
+            arrow(d, P(gx + hb, gy), P(gx + hb + 0.35 * ah, gy), fill=col, w=4 * S, head=12 * S)
+        gxp, gyp = P(gx - hb, gy - hb)
+        put(im, (gxp, gyp + 10 * S), "Goal", 22 * S, col)
+    d.rectangle([0, 0, w * S - 1, h * S - 1], outline=RULE, width=S)
+    return im.resize((w, h), Image.LANCZOS)
+
+
+def goal_scene(s, D):
+    im = canvas()
+    d = ImageDraw.Draw(im)
+    header(im, r"Real robot $\cdot$ the goal", "Where should the box go?",
+           "The robot tracks its own pose with the LiDAR, so a goal can be given in the room")
+    # left: these trials
+    lx, lw, top, ph = MX, 760, 250, 600
+    panel_title(im, lx, top, "In these trials")
+    S = SS
+    pl = Image.new("RGB", (lw * S, ph * S), BG)
+    dl = ImageDraw.Draw(pl)
+    k = ph * S / 3.0
+
+    def P(x, y):  # forward is up
+        return (lw * S / 2 - k * y, ph * S - 0.35 * k - k * x)
+
+    for gx in np.arange(0.0, 2.6, 0.5):
+        dl.line([P(gx, -1.2), P(gx, 1.2)], fill=GRID, width=S)
+    a1 = ease(s / 1.5)
+    px, py = P(0, 0)
+    dl.polygon([P(0.28, 0.0), P(-0.1, 0.12), P(-0.1, -0.12)], fill=ACC)
+    hb = 0.115
+    dl.rectangle([*P(1.0 + hb, hb), *P(1.0 - hb, -hb)], fill=BOX_F, outline=BOX_E, width=2 * S)
+    L = 2.0 * a1
+    for j in np.arange(0.3, max(0.3, L - 0.12), 0.12):
+        dl.line([P(j, 0), P(min(j + 0.06, L - 0.12), 0)], fill=INK3, width=3 * S)
+    if a1 >= 1:
+        dl.rectangle([*P(2.0 + hb, hb), *P(2.0 - hb, -hb)], outline=GOAL_C, width=4 * S)
+    pl = pl.resize((lw, ph), Image.LANCZOS)
+    im.paste(pl, (lx, top + 30))
+    d.rectangle([lx, top + 30, lx + lw - 1, top + 30 + ph - 1], outline=RULE)
+    put(im, (lx + lw / 2 + 60, top + 30 + ph - 0.35 * ph / 3.0 - 2.0 * ph / 3.0 - 16), r"Goal, $2$ m ahead", 26, GOAL_C)
+    put(im, (lx + lw / 2 + 60, top + 30 + ph - 0.35 * ph / 3.0 - 1.0 * ph / 3.0 - 16), "Box", 26, INK2)
+    put(im, (lx + lw / 2 + 40, top + 30 + ph - 0.35 * ph / 3.0 - 16), "Start mark", 26, ACC)
+    put(im, (lx, top + 30 + ph + 20), "Goal fixed in the start frame; LiDAR odometry keeps it in place", 26, INK2)
+    # right: on the map
+    rx = lx + lw + 80
+    rw = W - MX - rx
+    a2 = ease((s - D * 0.45) / 0.8)
+    if a2 > 0:
+        panel_title(im, rx, top, "Or picked on the room map")
+        mp = map_panel(rw, ph, ease((s - D * 0.55) / 1.6))
+        paste_a(im, mp, (rx, top + 30), a2)
+        put(im, (rx, top + 30 + ph + 20), "LiDAR map: tap the goal and its heading; the robot relocalizes first", 26, mix(INK2, a2))
+    return im
+
+
+ROBOT_PTS = dict(cam=(748, 148), lidar=(690, 182), jetson=(520, 250), motor=(330, 285))
+SENSORS = [("cam", "Intel RealSense D435i", "RGB camera tilted to the floor: reads the box tags"),
+           ("lidar", "Livox Mid-360", "3D LiDAR: where the robot is (odometry)"),
+           ("jetson", "NVIDIA Jetson Orin NX", "onboard computer: runs everything"),
+           ("motor", r"$12$ motors and an IMU", "joint angles, body orientation")]
+
+
+def robot_scene(s, D, photo):
+    im = canvas()
+    header(im, "The robot", "Unitree Go2 EDU, with sensors we mounted and software we wrote")
+    ph, (px, py) = fit(photo, (MX, 200, 980, 740))
+    py = 200
+    im.paste(ph, (px, py))
+    k = ph.width / 1020
+    d = ImageDraw.Draw(im)
+    x = MX + 1040
+    step = (D - 6.0) / len(SENSORS)
+    for j, (key, name, what) in enumerate(SENSORS):
+        a = ease((s - 0.8 - step * j) / 0.6)
+        if a <= 0:
+            continue
+        y = 220 + 120 * j
+        p = (px + ROBOT_PTS[key][0] * k, py + ROBOT_PTS[key][1] * k)
+        q = (x - 16, y + 22)
+        c = mix(ACC, a)
+        d.ellipse([p[0] - 8, p[1] - 8, p[0] + 8, p[1] + 8], outline=c, width=3)
+        e = ease(a * 1.4)
+        d.line([p, (p[0] + (q[0] - p[0]) * e, p[1] + (q[1] - p[1]) * e)], fill=c, width=2)
+        put(im, (x, y), name, 32, INK, True, alpha=a)
+        put(im, (x, y + 46), what, 27, INK2, alpha=a)
+    a = ease((s - (D - 5.5)) / 0.8)
+    if a > 0:
+        d.rectangle([x - 10, 720, W - MX, 940], fill=mix(ACC_BG, a), outline=mix(ACC, a), width=2)
+        put(im, (x + 14, 742), "Nothing here is factory software", 32, ACC, True, alpha=a)
+        for j, ln in enumerate(["Perception, odometry, both policies and the joint",
+                                r"control at $50$ Hz are our own code. Only the motor",
+                                "drivers come from Unitree."]):
+            put(im, (x + 14, 796 + 40 * j), ln, 28, INK, alpha=a)
+    return im
+
+
+class Clip:
+    """Looping reader of a video file, one frame per call, optionally cropping a top bar (old captions)."""
+
+    def __init__(self, path, crop_top=0, start=0.0):
+        self.path, self.crop, self.start = path, crop_top, start
+        self._open()
+
+    def _open(self):
+        self.rd = imageio.get_reader(self.path)
+        self.fps = self.rd.get_meta_data()["fps"]
+        self.acc = 0.0
+        for _ in range(int(self.start * self.fps)):
+            self.rd.get_next_data()
+        if not hasattr(self, "last"):
+            img = Image.fromarray(self.rd.get_next_data())
+            self.last = img.crop((0, self.crop, img.width, img.height)) if self.crop else img
+
+    def next(self):
+        self.acc += self.fps / FPS
+        f = None
+        while self.acc >= 1.0:
+            try:
+                f = self.rd.get_next_data()
+            except (IndexError, StopIteration):
+                self._open()
+                f = self.rd.get_next_data()
+            self.acc -= 1.0
+        if f is not None:
+            img = Image.fromarray(f)
+            self.last = img.crop((0, self.crop, img.width, img.height)) if self.crop else img
+        return self.last
+
+
+TRAIN_CLIPS = [("videos/etapa1c2_real_model2999.mp4", 0, "Locomotion: follow speed, height and pitch commands"),
+               ("videos/etapa1b_posture_model1499.mp4", 0, "Locomotion: crouch and tilt the body on command"),
+               (args.isaac, 0, "Pushing: boxes of many sizes and masses"),
+               (args.isaac, 0, "Pushing: the goal has a position and a heading")]
+TRAIN_START = [3.0, 3.0, 0.0, 80.0]  # seconds into each clip
+
+
+def train_grid(s, frames):
+    im = canvas()
+    header(im, r"Training $\cdot$ Isaac Lab", r"Thousands of robots learn at once, $2048$ in parallel",
+           "First to walk on command, then to push")
+    gw, gh, gap = (W - 2 * MX - 24) // 2, 0, 24
+    gh = round(gw * 9 / 16)
+    gh = min(gh, (H - 230 - 60 - gap) // 2 - 40)
+    gw2 = round(gh * 16 / 9)
+    x0 = (W - 2 * gw2 - gap) // 2
+    for j, (fr, (_, _, lab)) in enumerate(zip(frames, TRAIN_CLIPS)):
+        cx, cy = x0 + (j % 2) * (gw2 + gap), 196 + (j // 2) * (gh + 44 + gap)
+        a = ease((s - 0.25 * j) / 0.5)
+        th = fr.copy()
+        th = th.crop(_cover(th.width, th.height, gw2, gh)).resize((gw2, gh), Image.LANCZOS)
+        paste_a(im, th, (cx, cy), a)
+        put(im, (cx, cy + gh + 8), lab, 26, INK2, alpha=a)
+    return im
+
+
+def _cover(w, h, tw, th):
+    """Centred crop box of a w x h image with the aspect of tw x th."""
+    if w / h > tw / th:
+        nw = h * tw / th
+        return (round((w - nw) / 2), 0, round((w + nw) / 2), h)
+    nh = w * th / tw
+    return (0, round((h - nh) / 2), w, round((h + nh) / 2))
+
+
+MJ_PUSH = 8.74  # MuJoCo video second of the push start (sim time at policy start + 1 s, from recta.truth.npy and recta.npz)
+
+
+def sim_vs_real(sim, real, tp, r):
+    im = canvas()
+    header(im, "Simulation and reality", "Same policy, same task: push the box 2 m straight ahead",
+           "Left: MuJoCo, with the robot's deployment code. Right: the real Go2. Box start poses differ slightly.")
+    gap = 32
+    w = (W - 2 * MX - gap) // 2
+    h = round(w * 9 / 16)
+    for j, (fr, lab) in enumerate(((sim, "Simulation (MuJoCo)"), (real, "Real robot"))):
+        x = MX + j * (w + gap)
+        th = fr.crop(_cover(fr.width, fr.height, w, h)).resize((w, h), Image.LANCZOS)
+        if j == 1:
+            th = th.filter(ImageFilter.UnsharpMask(radius=1.2, percent=40, threshold=2))
+        put(im, (x, 214), lab, 32, INK, True)
+        im.paste(th, (x, 262))
+    put(im, (MX, 262 + h + 20), rf"$t = {max(tp, 0.0):.1f}$ s after the push starts", 30, INK2)
+    put(im, (W - MX, 262 + h + 20), r"$1\times$ speed", 30, INK3, align="right")
+    return im
+
+
+# ----------------------------------------------------------------------------------------------- video plumbing
+@functools.lru_cache(maxsize=1)
+def corner_logos(h=30):
+    """Small logo strip for the bottom right corner of every frame."""
+    lgs = [lg for lg in (logo(n) for n in ("raptor", "tamiu", "itch")) if lg is not None]
+    lgs = [lg.resize((round(lg.width * h / lg.height), h), Image.LANCZOS) for lg in lgs]
+    strip = Image.new("RGBA", (sum(lg.width for lg in lgs) + 18 * (len(lgs) - 1), h), (255, 255, 255, 0))
+    x = 0
+    for lg in lgs:
+        strip.paste(lg, (x, 0), lg)
+        x += lg.width + 18
+    return strip
+
+
+def brand(im):
+    s = corner_logos()
+    im = im.copy()
+    im.paste(s, (W - 28 - s.width, H - 22 - s.height), s)
+    return im
+
+
 class Writer:
     def __init__(self, path):
-        self.w = imageio.get_writer(path, fps=FPS, codec="libx264", quality=8, macro_block_size=8, pixelformat="yuv420p")
+        self.w = imageio.get_writer(path, fps=FPS, codec="libx264", quality=None, macro_block_size=8, pixelformat="yuv420p",
+                                    output_params=["-crf", "16", "-preset", "slow", "-tune", "film"])
         self.n = 0
 
+    brand = True  # small logos in the corner (off for the title and closing cards)
+
     def add(self, im, secs=None, frames=1):
-        a = np.asarray(im)
+        a = np.asarray(brand(im) if self.brand else im)
         for _ in range(frames if secs is None else round(secs * FPS)):
             self.w.append_data(a)
             self.n += 1
@@ -317,14 +1043,18 @@ class Writer:
         a, b = np.asarray(a).astype(np.float32), np.asarray(b).astype(np.float32)
         k = round(secs * FPS)
         for i in range(k):
-            self.add(Image.fromarray(((1 - (i + 1) / k) * a + (i + 1) / k * b).astype(np.uint8)))
+            s = 0.5 - 0.5 * math.cos(math.pi * (i + 1) / k)
+            self.add(Image.fromarray(((1 - s) * a + s * b).astype(np.uint8)))
 
 
 def video_frames(path):
+    """(time, frame); phone videos have a <name>.pts.json with the true frame times (they drop frames)."""
     rd = imageio.get_reader(path)
     fps = rd.get_meta_data()["fps"]
+    pf = os.path.splitext(path)[0] + ".pts.json"
+    pts = json.load(open(pf)) if os.path.exists(pf) else None
     for i, f in enumerate(rd):
-        yield i / fps, Image.fromarray(f)
+        yield (pts[i] if pts is not None and i < len(pts) else i / fps), Image.fromarray(f)
 
 
 def resample(path, schedule):
@@ -333,7 +1063,7 @@ def resample(path, schedule):
     for t0, t1, sp in schedule:
         n = int((t1 - t0) * FPS / sp)
         want += [(t0 + j * sp / FPS, sp) for j in range(n)]
-    gen, cur, (ts, fr) = video_frames(path), None, (None, None)
+    gen, (ts, fr) = video_frames(path), (None, None)
     nxt = next(gen)
     for tw, sp in want:
         while nxt is not None and nxt[0] <= tw:
@@ -343,70 +1073,62 @@ def resample(path, schedule):
             yield ts, fr, sp
 
 
-def sim_frame(src, kicker, title, sub, top, bottom, speed="1×"):
+def sim_frame(src, kicker, title, sub, top, bottom, speed=r"$1\times$"):
     im = canvas()
-    d = ImageDraw.Draw(im)
-    header(d, kicker, title, sub)
-    vid, (vx, vy) = fit(src, (40, 160, 1840, 860))
+    header(im, kicker, title, sub)
+    vid, (vx, vy) = fit(src, (MX, 200, W - 2 * MX, 790))
+    vy = 200
     im.paste(vid, (vx, vy))
-    badge(d, vx + vid.width - 16, vy + 16, speed)
-    if top:
-        d.rounded_rectangle([vx + 16, vy + 16, vx + 30 + d.textlength(top, font=F_S) + 14, vy + 58], radius=8, fill=PANEL)
-        d.text((vx + 30, vy + 21), top, font=F_S, fill=INK)
+    cy = vy + vid.height + 14
+    right = (top + r" $\cdot$ " if (bottom and top) else "") + f"{speed} speed"
     if bottom:
-        d.rounded_rectangle([vx + 16, vy + vid.height - 58, vx + 30 + d.textlength(bottom, font=F_S) + 14, vy + vid.height - 16],
-                            radius=8, fill=PANEL)
-        d.text((vx + 30, vy + vid.height - 53), bottom, font=F_S, fill=GREEN)
+        label_under(im, vx, cy, vid.width, bottom, right, GOAL_C, mark=GOAL_C)
+    else:
+        label_under(im, vx, cy, vid.width, top or "", right, INK)
     return im
 
 
 def results_card(runs_tab):
+    """The message of the real trials, not a lab report: what was achieved and what limits it."""
     im = canvas()
     d = ImageDraw.Draw(im)
-    header(d, "Real robot results (draft)", "7 consecutive pushes with LiDAR odometry: 7 of 7 reached the goal",
-           "Same box and goal (2.0 m ahead); box start pose varied by hand; policy 3n, no fine-tuning on the robot")
-    cols = [("Trial", 120), ("Box start (m)", 330), ("Time (s)", 600), ("Est. error (cm)", 820), ("Measured (cm)", 1110)]
-    y = 250
-    for name, x in cols:
-        d.text((x, y), name, font=font(30, True), fill=INK)
-    d.line([(100, y + 50), (1420, y + 50)], fill=INK3, width=2)
-    for i, row in enumerate(runs_tab):
-        yy = y + 70 + 52 * i
-        for (name, x), v in zip(cols, row):
-            d.text((x, yy), v, font=F_M, fill=INK2)
-    d.line([(100, y + 70 + 52 * len(runs_tab)), (1420, y + 70 + 52 * len(runs_tab))], fill=INK3, width=2)
-    yy = y + 100 + 52 * len(runs_tab)
-    for ln in ["* Robot moved off its start mark before the start; with the goal in the start frame, that error carries over.",
-               "Without LiDAR (leg odometry): 12–25 s and box estimates that drifted from reality.",
-               "Measured error is dominated by placing the robot on its start mark: 1° of heading moves the goal 3.5 cm.",
-               "Next: read the goal from a sign with the front camera, so the start pose no longer matters."]:
-        d.text((120, yy), "• " + ln, font=F_S, fill=INK2)
-        yy += 44
+    header(im, "Real robot", "Seven pushes in a row, seven times at the goal",
+           r"The policies trained in simulation run unchanged on the robot $\cdot$ box $23\times23\times9$ cm, goal $2$ m away")
+    times = [float(re.sub(r"[^\d.]", "", row[2])) for row in runs_tab]
+    errs = [float(re.sub(r"[^\d.]", "", row[3])) for row in runs_tab]
+    tiles = [(f"${len(runs_tab)}/{len(runs_tab)}$", "pushes reach the goal"),
+             (f"${float(np.median(times)):.0f}$ s", "typical push, start to goal"),
+             (f"${float(np.mean(errs)):.0f}$ cm", "mean final error (estimated)"),
+             ("$0$", "falls, no fine-tuning")]
+    tw, x, y = (W - 2 * MX - 3 * 48) / 4, MX, 300
+    for big, small in tiles:
+        d.line([(x, y), (x + tw, y)], fill=INK, width=2)
+        put(im, (x, y + 40), big, 96, INK, True)
+        put(im, (x, y + 170), small, 30, INK2)
+        x += tw + 48
+    yy = 640
+    for ln in [r"Pushing works without seeing the box: the camera loses it under the head, and the robot keeps it on course from memory.",
+               r"Most of the remaining error is where the robot starts: $1^\circ$ of heading at the start moves the goal $3.5$ cm."]:
+        put(im, (MX, yy), ln, 31, INK2)
+        yy += 62
     return im
 
 
-TABLE = [("1", "1.00, +0.05", "8.0", "9", "5"), ("2", "0.64, +0.39", "8.1", "8", "15"),
-         ("3", "0.82, +0.19", "7.4", "5", "30*"), ("4", "1.06, −0.10", "8.9", "6", "–"),
-         ("5", "1.01, −0.12", "8.7", "8", "“good”"), ("6", "1.06, +0.03", "7.6", "8", "–"), ("7 (untethered)", "0.93, +0.05", "15.0", "7.5", "–")]
+TABLE = [("$1$", "$1.00,\\ +0.05$", "$8.0$", "$9$", "$5$"), ("$2$", "$0.64,\\ +0.39$", "$8.1$", "$8$", "$15$"),
+         ("$3$", "$0.82,\\ +0.19$", "$7.4$", "$5$", "$30^\\ast$"), ("$4$", "$1.06,\\ -0.10$", "$8.9$", "$6$", "--"),
+         ("$5$", "$1.01,\\ -0.12$", "$8.7$", "$8$", "good"), ("$6$", "$1.06,\\ +0.03$", "$7.6$", "$8$", "--"),
+         ("$7$ (untethered)", "$0.93,\\ +0.05$", "$15.0$", "$7.5$", "--")]
 
 
 LOGO_DIRS = ("videos/paper/logos", "medidas/logos")
 AUTHORS = [("Gerardo Flores", "1,2"), ("Abraham Rodríguez-Mata", "2")]
-AFFIL = ["\u00b9 RAPTOR Lab, Texas A&M International University, Laredo, TX, USA",
-         "\u00b2 Tecnológico Nacional de México / Instituto Tecnológico de Chihuahua, Mexico"]
+AFFIL = [r"$^1$ RAPTOR Lab, Texas A&M International University, Laredo, TX, USA",
+         r"$^2$ Tecnológico Nacional de México / Instituto Tecnológico de Chihuahua, Mexico"]
 
 
-def authors_line(d, y, size):
-    """Author names with superscript affiliation numbers, centred."""
-    f, fs, sep = font(size), font(round(size * 0.58)), "      "
-    parts = [(n, sup) for n, sup in AUTHORS]
-    total = sum(d.textlength(n, font=f) + d.textlength(sup, font=fs) for n, sup in parts) + d.textlength(sep, font=f) * (len(parts) - 1)
-    x = (W - total) / 2
-    for i, (n, sup) in enumerate(parts):
-        d.text((x, y), n, font=f, fill=INK)
-        x += d.textlength(n, font=f)
-        d.text((x + 2, y - size * 0.12), sup, font=fs, fill=INK)
-        x += d.textlength(sup, font=fs) + (d.textlength(sep, font=f) if i < len(parts) - 1 else 0)
+def authors_line(im, x, y, size):
+    for i, (n, sup) in enumerate(AUTHORS):
+        x += put(im, (x, y), n, size) + (70 if i < len(AUTHORS) - 1 else 0)
 
 
 def logo(name):
@@ -418,56 +1140,46 @@ def logo(name):
     return None
 
 
-def logo_row(im, y, h=120):
-    """RAPTOR Lab, TAMIU and ITCH logos centred at height y (a text mark when a file is missing)."""
-    d = ImageDraw.Draw(im)
-    items = []
+def logo_row(im, x, y, h=96):
     for name, txt in (("raptor", "RAPTOR Lab"), ("tamiu", "TAMIU"), ("itch", "IT Chihuahua")):
         lg = logo(name)
         if lg is not None:
-            items.append(lg.resize((round(lg.width * h / lg.height), h), Image.LANCZOS))
+            lg = lg.resize((round(lg.width * h / lg.height), h), Image.LANCZOS)
+            im.paste(lg, (x, y), lg)
+            x += lg.width + 72
         else:
-            f = font(44, True)
-            tw = round(d.textlength(txt, font=f))
-            mark = Image.new("RGBA", (tw + 48, h), (0, 0, 0, 0))
-            md = ImageDraw.Draw(mark)
-            md.rounded_rectangle([0, 0, tw + 47, h - 1], radius=14, outline=INK2, width=2)
-            md.text((24, (h - 52) / 2), txt, font=f, fill=INK)
-            items.append(mark)
-    gap, pad = 80, 28
-    total = sum(i.width for i in items) + gap * (len(items) - 1)
-    x = (W - total) // 2
-    d.rounded_rectangle([x - 2 * pad, y - pad, x + total + 2 * pad, y + h + pad], radius=18, fill=(255, 255, 255))
-    for it in items:
-        im.paste(it, (x, y), it)
-        x += it.width + gap
+            x += put(im, (x, y + h / 2 - 24), txt, 40, INK, True) + 72
+
+
+TITLE = "Pushing Boxes with the Head"
+SUBTITLE = "Hierarchical reinforcement learning on a quadruped, from simulation to the real robot"
 
 
 def intro_card():
     im = canvas()
     d = ImageDraw.Draw(im)
-    ctext(d, 230, "Pushing Boxes with the Head", font(76, True))
-    ctext(d, 335, "Hierarchical reinforcement learning on a quadruped, from simulation to the real robot", F_M, INK2)
-    authors_line(d, 450, 40)
-    for i, ln in enumerate(AFFIL):
-        ctext(d, 515 + 38 * i, ln, F_S, INK2)
-    logo_row(im, 650)
-    ctext(d, 850, "Draft · December 2026 · work in progress", F_S, INK3)
+    x = 200
+    put(im, (x, 228), TITLE, 88, INK, True)
+    put(im, (x, 346), SUBTITLE, 36, INK2)
+    authors_line(im, x, 480, 42)
+    logo_row(im, x, 620)
+    d.line([(x, 880), (W - 200, 880)], fill=RULE, width=1)
+    put(im, (x, 898), r"December 2026", 24, INK3)
     return im
 
 
 def end_card():
+    """Closing slide: title, authors, logos, code."""
     im = canvas()
     d = ImageDraw.Draw(im)
-    ctext(d, 150, "Next", font(60, True))
-    for i, ln in enumerate(["Goals anywhere in the room, independent of the start pose",
-                            "Obstacles (curriculum) · bigger boxes · goals given in natural language",
-                            "RL proposes, a barrier-Lyapunov controller keeps the box in front of the head"]):
-        ctext(d, 245 + 46 * i, ln, F_S, INK2)
-    authors_line(d, 500, 34)
-    logo_row(im, 590, h=110)
-    ctext(d, 790, "github.com/gfloresc/go2-push", font(34), LBLUE)
-    ctext(d, 870, "Thanks for watching", font(46, True))
+    x = 200
+    put(im, (x, 250), TITLE, 76, INK, True)
+    put(im, (x, 352), SUBTITLE, 34, INK2)
+    authors_line(im, x, 470, 40)
+    logo_row(im, x, 580, h=96)
+    d.line([(x, 790), (W - 200, 790)], fill=RULE, width=1)
+    put(im, (x, 812), "github.com/gfloresc/go2-push", 32, INK2)
+    put(im, (W - 200, 812), "Thank you", 32, INK2, align="right")
     return im
 
 
@@ -500,6 +1212,7 @@ class Narration:
         out = np.zeros(int(n_frames / FPS * sr) + sr, dtype=np.float32)
         for t, key in self.clips:
             with wave.open(os.path.join(self.folder, key + ".wav")) as w:
+                assert w.getframerate() == sr, f"{key}.wav must be {sr} Hz"
                 a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
             i = int(t * sr)
             out[i:i + len(a)] += a[: len(out) - i]
@@ -521,19 +1234,79 @@ def mux(video, sr, audio, out):
         w.setframerate(sr)
         w.writeframes(pcm.tobytes())
     subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-y", "-i", video, "-i", wav, "-map", "0:v", "-map",
-                    "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", out], check=True)
+                    "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", out],
+                   check=True)
     os.remove(wav)
 
 
+def run_schedule(r):
+    """From 2 s before the push to 2 s after it lies down; standing up is cut (it is silent and slow)."""
+    return [(max(0.0, r["T_PUSH"] - 2.0), r["T_PUSH"] + r["rel"]["LIE"] + 2.0, 1.0)]
+
+
+def how_assets(r):
+    frames = [(ts, f) for ts, f in video_frames(r["video"]) if r["T_PUSH"] - 0.2 <= ts <= r["T_PUSH"] + r["t_succ"] + 0.2]
+    photo = min(frames + [(ts, f) for ts, f in video_frames(r["video"]) if abs(ts - PHOTO_T) < 0.05],
+                key=lambda x: abs(x[0] - PHOTO_T))[1]
+    rd = imageio.get_reader(args.isaac)
+    isaac = [Image.fromarray(f) for i, f in enumerate(rd) if i < 450 and i % 2 == 0]
+    from PIL import ImageOps
+
+    robot = ImageOps.exif_transpose(Image.open(ROBOT_PHOTO)).resize((2040, 1536), Image.LANCZOS)
+    return frames, photo, isaac, robot
+
+
+SCENES = [("robot", robot_scene), ("how1", how_task), ("how2", how_sense), ("how3", how_policies), ("theory", theory_scene),
+          ("how4", how_sim)]
+
+
+def scene(fn, s, D, r, frames, photo, isaac, robot):
+    if fn is robot_scene:
+        return robot_scene(s, D, robot)
+    if fn is how_task:
+        return how_task(s, D, r, photo)
+    if fn is how_sense:
+        return how_sense(s, D, r)
+    if fn is how_policies:
+        return how_policies(s, D, r, frames)
+    if fn is theory_scene:
+        return theory_scene(s, D)
+    return how_sim(s, D, isaac)
+
+
 def main():
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     runs = [load_run(dict(r)) for r in RUNS]
+    hr = runs[HOW]
+    frames, photo, isaac, robot = how_assets(hr)
     intro = intro_card()
-    method = method_card()
+    dur = json.load(open(os.path.join(args.narration, "durations.json")))
     if args.preview:
         base = os.path.splitext(args.out)[0]
         intro.save(base + "_intro.png")
+        section_card("03", "Real robot", r"Unitree Go2 EDU $\cdot$ policies on the onboard Jetson $\cdot$ no fine-tuning").save(
+            base + "_section.png")
+        results_card(TABLE).save(base + "_results.png")
+        goal_scene(9.0, 12.0).save(base + "_goal.png")
         end_card().save(base + "_end.png")
+        for key, fn in SCENES:
+            D = dur.get(key, 12.0) + 1.0
+            for frac in (0.5, 1.0):
+                scene(fn, D * frac, D, hr, frames, photo, isaac, robot).save(base + f"_{key}_{frac:.1f}.png")
+        for r in runs:
+            tp = 2.0
+            tv = r["T_PUSH"] + tp
+            f = next(fr for ts, fr in video_frames(r["video"]) if ts >= tv)
+            real_frame(r, f, tv, 1.0).save(base + f"_{r['cue']}.png")
+        rd = imageio.get_reader(args.mujoco)
+        sim_frame(Image.fromarray(rd.get_data(150)), r"Sim-to-sim $\cdot$ MuJoCo", "Same task as the real test",
+                  "The robot's deployment code against MuJoCo physics", "Inset: simulated camera image", None).save(
+            base + "_mujoco.png")
+        clips = [Clip(p, c, t0 + 3.0) for (p, c, _), t0 in zip(TRAIN_CLIPS, TRAIN_START)]
+        train_grid(2.0, [c.next() for c in clips]).save(base + "_train.png")
+        sim = Clip(args.mujoco, 0, MJ_PUSH + 2.0).next()
+        real = next(fr for ts, fr in video_frames(hr["video"]) if ts >= hr["T_PUSH"] + 2.0)
+        sim_vs_real(sim, real, 2.0, hr).save(base + "_simreal.png")
         print("[PAPER] preview stills written")
         return
 
@@ -541,84 +1314,124 @@ def main():
     wr = Writer(silent)
     say = Narration(args.narration, wr)
     say("intro", 0.6)
+    wr.brand = False
     wr.add(intro, 1.0)
-    say.hold_until_done(intro, 1.2)
-    wr.fade(intro, method)
-    say("method")
-    wr.add(method, 2.0)
-    say.hold_until_done(method, 1.0)
+    say.hold_until_done(intro, 0.8)
+    wr.brand = True
+    last = intro
+    for key, fn in SCENES:  # each scene lasts its narration cue
+        D = dur.get(key, 10.0) + 1.2
+        first = scene(fn, 0.0, D, hr, frames, photo, isaac, robot)
+        wr.fade(last, first, 0.5)
+        say(key, 0.2)
+        for i in range(round(D * FPS)):
+            last = scene(fn, i / FPS, D, hr, frames, photo, isaac, robot)
+            wr.add(last)
 
     # 1. Isaac Lab
-    sec = section_card("1", "Training in simulation", "Isaac Lab · thousands of parallel robots · boxes of many sizes and masses")
-    wr.fade(method, sec)
-    say("isaac", 0.5)
-    wr.add(sec, 2.5)
-    last = sec
-    if os.path.exists(args.isaac):
-        meta = json.load(open(os.path.splitext(args.isaac)[0] + ".json"))
+    sec = section_card("01", "Training in simulation", r"Isaac Lab $\cdot$ thousands of robots in parallel $\cdot$ boxes of many sizes and masses")
+    wr.fade(last, sec)
+    wr.add(sec, 2.0)
+    clips = [Clip(p, c, t0) for (p, c, _), t0 in zip(TRAIN_CLIPS, TRAIN_START)]
+    D = dur.get("train", 10.0) + 1.5
+    say("train", 0.3)
+    for i in range(round(D * FPS)):
+        fr = train_grid(i / FPS, [c.next() for c in clips])
+        if i == 0:
+            wr.fade(sec, fr, 0.5)
+        wr.add(fr)
+        last = fr
+    if os.path.exists(args.isaac_eps):
+        say("isaac", 0.3)
+        meta = json.load(open(os.path.splitext(args.isaac_eps)[0] + ".json"))
         eps = meta["episodes"]
-        rd = imageio.get_reader(args.isaac)
+        rd = imageio.get_reader(args.isaac_eps)
         acc, said_end = 0.0, False
         keep = [eps[j] for j in ISAAC_EPS if j < len(eps)]
         for i, f in enumerate(rd):
             ep = next((e for e in keep if e["start"] <= i < e["end"]), None)
             if ep is None:
+                if i >= max(e["end"] for e in keep):
+                    break
                 continue
+            if ep is keep[-1] and i == ep["start"]:
+                say("isaac_big", 0.0)
             sx, sy, sz = ep["box"]
-            top = f"Box {100 * sx:.0f} × {100 * sy:.0f} × {100 * sz:.0f} cm, {ep['mass']:.1f} kg"
+            top = rf"Box ${100 * sx:.0f}\times{100 * sy:.0f}\times{100 * sz:.0f}$ cm, ${ep['mass']:.1f}$ kg"
             bottom = None
             if ep["t_goal"] is not None and i >= ep["end"] - 2 * meta["fps"]:
-                bottom = f"At the goal in {ep['t_goal']:.1f} s (±10 cm, ±8°), then backs off"
+                bottom = rf"At the goal in ${ep['t_goal']:.1f}$ s (within $10$ cm and $8^\circ$), then backs off"
             # "backs off" is said when an episode reaches its goal after the first cue is over
-            if not said_end and ep["t_goal"] is not None and wr.n / FPS > say.busy and \
+            if not said_end and ep is keep[-1] and ep["t_goal"] is not None and wr.n / FPS > say.busy and \
                     i >= ep["start"] + ep["t_goal"] * meta["fps"] - 3:
                 say("isaac_end", 0.0)
                 said_end = True
-            last = sim_frame(Image.fromarray(f), "Simulation · Isaac Lab", "Push policy 3n (the one deployed on the robot)",
-                             "Goal with position and heading; perception through the simulated camera field of view", top, bottom,
-                             f"{ISAAC_SPEED:g}×")
+            last = sim_frame(Image.fromarray(f), r"Simulation $\cdot$ Isaac Lab", "Push policy 3n, the one running on the robot",
+                             "The goal has a position and a heading; the box is seen through the simulated camera", top, bottom,
+                             rf"${ISAAC_SPEED:g}\times$")
             acc += FPS / meta["fps"] / ISAAC_SPEED
             wr.add(last, frames=int(acc))
             acc -= int(acc)
         say.hold_until_done(last, 0.5)
     # 2. MuJoCo
-    sec2 = section_card("2", "Sim-to-sim check", "MuJoCo · simulated RealSense images and the real AprilTag detector")
+    sec2 = section_card("02", "Sim-to-sim check", r"MuJoCo $\cdot$ rendered camera images and the real AprilTag detector")
     wr.fade(last, sec2)
     say("mujoco", 0.5)
     wr.add(sec2, 2.5)
-    for ts, f, sp in resample(args.mujoco, [(0.0, 24.0, 1.0)]):
-        last = sim_frame(f, "Sim-to-sim · MuJoCo", "Same task as the real test: box 23 × 23 × 9 cm, goal 2 m ahead",
-                         "Deployment code of the robot (ONNX policies, 50 Hz control loop) running against MuJoCo physics",
-                         "Inset: simulated RealSense image with AprilTag detections", None)
+    said_mid = False
+    for ts, f, sp in resample(args.mujoco, [(5.0, 18.0, 1.0)]):
+        if not said_mid and ts >= MJ_PUSH:
+            say("mujoco_mid", 0.0)
+            said_mid = True
+        last = sim_frame(f, r"Sim-to-sim $\cdot$ MuJoCo", r"Same task as the real test: box $23\times23\times9$ cm, goal $2$ m ahead",
+                         r"The robot's deployment code (ONNX policies, $50$ Hz control loop) against MuJoCo physics",
+                         "Top left: rendered camera image with the AprilTag detections", None)
         wr.add(last)
+    say.hold_until_done(last, 0.3)
+    # sim and real side by side
+    simc = Clip(args.mujoco, 0, MJ_PUSH - 1.0)
+    L = max(10.0, dur.get("simreal", 8.0) + 1.5)
+    reals = [(ts, f) for ts, f in video_frames(hr["video"]) if hr["T_PUSH"] - 1.2 <= ts <= hr["T_PUSH"] + L]
+    first = True
+    for i in range(round(L * FPS)):
+        tp = -1.0 + i / FPS
+        rf_ = min(reals, key=lambda x: abs(x[0] - (hr["T_PUSH"] + tp)))[1]
+        fr = sim_vs_real(simc.next(), rf_, tp, hr)
+        if first:
+            wr.fade(last, fr, 0.5)
+            say("simreal", 0.2)
+            first = False
+        wr.add(fr)
+        last = fr
+    say.hold_until_done(last, 0.3)
     # 3. real
-    sec3 = section_card("3", "Real robot", "Unitree Go2 EDU · policies on the onboard Jetson · no fine-tuning")
+    sec3 = section_card("03", "Real robot", r"Unitree Go2 EDU $\cdot$ policies on the onboard Jetson $\cdot$ no fine-tuning")
     wr.fade(last, sec3)
     say("real", 0.3)
     wr.add(sec3, 2.5)
-    say.hold_until_done(sec3, -2.0)
+    say.hold_until_done(sec3, -0.5)
+    D = dur.get("goal", 12.0) + 1.2
+    first = goal_scene(0.0, D)
+    wr.fade(sec3, first, 0.5)
+    say("goal", 0.2)
+    for i in range(round(D * FPS)):
+        last = goal_scene(i / FPS, D)
+        wr.add(last)
     for r in runs:
-        tp0 = r["T_PUSH"] + r["rel"]["STAND"]
-        t_end = r["T_PUSH"] + r["rel"]["LIE"] + 5.0
-        sched = [(tp0 - 0.5, tp0 + 3.0, 1.0)]
-        if r["T_PUSH"] - 1.5 - (tp0 + 3.0) > 3.0:  # long wait standing: fast forward
-            sched += [(tp0 + 3.0, r["T_PUSH"] - 1.5, 4.0)]
-            sched += [(r["T_PUSH"] - 1.5, t_end, 1.0)]
-        else:
-            sched += [(tp0 + 3.0, t_end, 1.0)]
         first, said_mid = True, False
-        for ts, f, sp in resample(r["video"], sched):
-            fr = real_frame(r, f, ts, sp, 0, 0)
+        for ts, f, sp in resample(r["video"], run_schedule(r)):
+            fr = real_frame(r, f, ts, sp)
             if first:
                 wr.fade(last, fr, 0.4)
-                say(f"run{r['trial']}", 0.2)
+                say(r["cue"], 0.2)
                 first = False
             if not said_mid and ts - r["T_PUSH"] > 1.5:
-                say(f"run{r['trial']}_mid", 0.0)
+                say(r["cue"] + "_mid", 0.0)
                 said_mid = True
             wr.add(fr)
             last = fr
-        wr.add(last, 1.0)
+        wr.add(last, 0.5)
+        say.hold_until_done(last, 0.3)
     res = results_card(TABLE)
     wr.fade(last, res)
     say("results", 0.5)
@@ -626,6 +1439,7 @@ def main():
     say.hold_until_done(res, 1.5)
     end = end_card()
     wr.fade(res, end)
+    wr.brand = False
     say("end", 0.4)
     wr.add(end, 5.0)
     say.hold_until_done(end, 2.0)
