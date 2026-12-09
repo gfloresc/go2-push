@@ -299,6 +299,13 @@ def main():
                     if args.goal_map is not None:
                         body = lio_rx.body_map_pose(ans)
                         goal[:] = map_goal_to_frame(np.array(args.goal_map), body)
+                        if YAW_TOL >= math.pi:
+                            # any final box yaw is fine, but the policy still turns the box to the goal yaw (trained
+                            # to +-180 deg): ask for the yaw it has when pushed straight there (box -> goal), as with
+                            # --goal 2 0 0 and the box in front. Real run: a 29 deg goal yaw made it turn hard with the
+                            # box under its head and it tripped on it
+                            src = box_est[:2] if push.last_seen is not None else robot_xy
+                            goal[2] = math.atan2(goal[1] - src[1], goal[0] - src[0])
                         reloc_info = (f", relocalized at ({body[0]:.2f}, {body[1]:.2f}, {math.degrees(body[2]):.0f} deg) "
                                       f"score {ans['score']:.2f}, goal in the start frame ({goal[0]:.2f}, {goal[1]:.2f}, "
                                       f"{math.degrees(goal[2]):.0f} deg)")
