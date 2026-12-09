@@ -123,7 +123,10 @@ class FinishSequence:
     """After the goal: stop keeping the pushing posture, walk backwards, then stand up (``scripts/push_finish.py``).
 
     The retreat is closed on the measured distance, with a time limit. -0.3 m/s because -0.2 m/s barely moved the
-    robot in simulation.
+    robot in simulation. Standing up ramps the height and pitch over ``FINISH_RISE_S`` and the sequence ends shortly
+    after (the controller then holds the standing pose and lies down): on the real robot the locomotion policy shook
+    the legs (steps in place, joint targets jumping ~0.15 rad every 20 ms) after a step from the pushing height to the
+    nominal one and while standing still with a zero command.
     """
 
     def __init__(self, posture, robot_xy):
@@ -141,8 +144,9 @@ class FinishSequence:
             moved = float(np.linalg.norm(np.asarray(robot_xy) - self.start_xy))
             if moved >= C.FINISH_BACK_DIST or self.t >= C.FINISH_BACK_MAX_S:
                 self.phase, self.t = "settle", 0.0
-        elif self.phase == "settle" and self.t >= C.FINISH_SETTLE_S:
+        elif self.phase == "settle" and self.t >= C.FINISH_RISE_S + C.FINISH_SETTLE_S:
             return None
         if self.phase == "settle":
-            return np.array([0.0, 0.0, 0.0, C.NOMINAL_HEIGHT, 0.0])
+            a = 0.5 - 0.5 * math.cos(math.pi * min(self.t / C.FINISH_RISE_S, 1.0))
+            return np.array([0.0, 0.0, 0.0, self.h + a * (C.NOMINAL_HEIGHT - self.h), (1.0 - a) * self.pitch])
         return np.array([-C.FINISH_BACK_SPEED if self.phase == "back" else 0.0, 0.0, 0.0, self.h, self.pitch])

@@ -127,6 +127,15 @@ class PushCurriculumCfg:
     goal_distance = CurrTerm(func=mdp.goal_distance_curriculum)
 
 
+def round_robin_clones(weights, num_clones):
+    """Env i gets box asset i % N, as the task assumes (mdp.box_sizes). The Isaac Lab default (``sequential``) gives
+    contiguous blocks (env i gets floor(i N / num_envs)), so with several sizes the spawned box of most envs was not
+    the size used for the observations, the simulated tags and the goal (found 2026-12-09, stages 3h-3q)."""
+    import numpy as np
+
+    return np.arange(num_clones) % len(weights)
+
+
 @configclass
 class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
     """Box pushing on flat ground."""
@@ -147,6 +156,7 @@ class Go2PushFlatEnvCfg(Go2LocoFlatRealEnvCfg):
         self.episode_length_s = 30.0
         self.scene.env_spacing = 8.0
         self.scene.num_envs = 1024
+        self.scene.clone_cfg.clone_strategy = round_robin_clones
 
         # scene: add a box
         self.scene.box = RigidObjectCfg(
@@ -503,3 +513,46 @@ class Go2PushGuessGoalFlatEnvCfg(Go2PushNoBackFlatEnvCfg):
         super().__post_init__()
         self.observations.policy.goal = ObsTerm(
             func=mdp.guessed_goal_pose, params={"guess_frac": 0.7, "guess_radius": 0.4, "reveal_dist_range": (0.4, 0.7)})
+
+
+@configclass
+class Go2PushDetFailFlatEnvCfg(Go2PushNoBackFlatEnvCfg):
+    """Stage 3p: the lid tags are read with the failure rates measured on the real robot.
+
+    Real pushes (2026-12-08) to goals 9-15 deg to the side failed: 3n turns and strafes at full command, the camera
+    loses the box (real robot sees it in 58% of the policy steps, 14-20% while turning faster than 1 rad/s; MuJoCo
+    82-100%) and the box estimate kept at the head is wrong once the box slides sideways. Recorded camera frames gave
+    the read rate of a tag inside the image: lower near the border, for close (large) tags and with the yaw rate
+    (motion blur, 10 ms exposure); see :class:`perceived_box_pose` ``det_fail``. Continued from 3n.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        for group in (self.observations.policy, self.observations.critic):
+            group.box.params["det_fail"] = {"base": 0.95, "edge": (0.4, 200.0),
+                                            "size": ((110.0, 1.0), (140.0, 0.65), (200.0, 0.6), (260.0, 0.1)),
+                                            "motion_w0": (0.9, 2.0), "focal": 920.0}
+
+
+@configclass
+class Go2PushSmoothFlatEnvCfg(Go2PushDetFailFlatEnvCfg):
+    """Stage 3q: smooth commands, and light boxes with an off-centre mass.
+
+    Real logs (2026-12-08): 3n switched its commands between their limits every 0.1-0.3 s (also in the good pushes); in
+    the failed ones the body turned at 2-7 rad/s with 20-27 deg of roll or pitch, and the camera showed the 23x23x9 box
+    tipped on its side next to the head. The real box holds ~10 loose stones (~1-1.5 kg, centre of mass anywhere);
+    the empty one was lighter than 0.3 kg. The command-rate cost goes from 0.05 to 0.3, sign flips of vx, vy and wz cost
+    0.2 each (:func:`command_sign_flip`), the box mass starts at 0.15 kg and its centre of mass is moved by up to
+    +-4 cm (x, y) and +-1.5 cm (z). Continued from 3p.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.rewards.command_rate.weight = -0.3
+        self.rewards.command_flip = RewTerm(func=mdp.command_sign_flip, weight=-0.2)
+        self.events.box_mass.params["mass_distribution_params"] = (0.15, 5.0)
+        self.events.box_com = EventTerm(
+            func=mdp.randomize_rigid_body_com,
+            mode="startup",
+            params={"asset_cfg": SceneEntityCfg("box"), "com_range": {"x": (-0.04, 0.04), "y": (-0.04, 0.04), "z": (-0.015, 0.015)}},
+        )

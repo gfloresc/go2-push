@@ -253,16 +253,20 @@ def detect_loop(frames_q, port, view):
         view["img"] = cv2.resize(img, (448, 252), interpolation=cv2.INTER_AREA)
 
 
+INSET_LEFT = os.environ.get("INSET_LEFT") == "1"  # camera view in the top left corner (keeps the robot clear)
+
+
 def inset(img, small):
-    """Camera view with its detections in the top right corner of a video frame."""
+    """Camera view with its detections in the top right (or left) corner of a video frame."""
     import cv2
 
     img = img.copy()
     h, w = small.shape[:2]
-    x0, y0 = img.shape[1] - w - 16, 16
+    x0, y0 = (16 if INSET_LEFT else img.shape[1] - w - 16), 16
     img[y0 - 3:y0 + h + 3, x0 - 3:x0 + w + 3] = 255
     img[y0:y0 + h, x0:x0 + w] = small
-    cv2.putText(img, "RealSense RGB + detector", (x0, y0 + h + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (30, 30, 30), 2)
+    if not INSET_LEFT:  # left inset: the caller labels it
+        cv2.putText(img, "RealSense RGB + detector", (x0, y0 + h + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (30, 30, 30), 2)
     return img
 
 

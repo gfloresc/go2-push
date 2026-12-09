@@ -75,6 +75,13 @@ class perceived_box_pose(ManagerTermBase):
     and v above which, in normalized image coordinates), the lid faces the camera and the tag is within
     ``max_tag_dist``. This replaces the horizontal field of view and the top view; a box at the head that is not
     seen is covered (blind contact).
+
+    Detection failures (``det_fail`` set, stage 3p): a tag that the geometry says is read is read only with a
+    probability measured on the real robot (deploy recordings 2026-12-08, 10 ms exposure): ``base``, times a factor
+    that grows from ``edge[0]`` at the image border to 1 at ``edge[1]`` px in, times a factor for large (close) tags
+    interpolated over ``size`` ((px, factor) points), times a motion-blur factor ``exp(-(wz / w0)^2)`` on the body
+    yaw rate, shared by all tags of a step (blur spoils the whole image), with ``w0`` fixed per env in ``motion_w0``.
+    Pixels use the focal length ``focal``. The random draws are shared by every instance of the term in a step.
     """
 
     def __init__(self, cfg, env: ManagerBasedEnv):
@@ -92,6 +99,8 @@ class perceived_box_pose(ManagerTermBase):
         self.blind_dist = lo + (hi - lo) * frac
         # per-env camera tilt offset (calibration error), another deterministic spread
         self.tilt_frac = 2.0 * torch.remainder(torch.arange(n, device=dev, dtype=torch.float32) * 0.7548776662, 1.0) - 1.0
+        # per-env motion-blur scale for det_fail (exposure, light), a third deterministic spread
+        self.blur_frac = torch.remainder(torch.arange(n, device=dev, dtype=torch.float32) * 0.5698402910, 1.0)
         env.box_camera_occluded = torch.zeros(n, device=dev)
         env.box_time_since_seen = self.time_since_seen.clone()
 
@@ -126,6 +135,7 @@ class perceived_box_pose(ManagerTermBase):
         max_tag_dist: float = 1.7,
         tag_inset: float | None = None,
         sizes: tuple | None = None,
+        det_fail: dict | None = None,
         box_cfg: SceneEntityCfg = SceneEntityCfg("box"),
     ) -> torch.Tensor:
         box = env.scene[box_cfg.name]
@@ -137,7 +147,8 @@ class perceived_box_pose(ManagerTermBase):
         real_cam = cam_tilt is not None
         if real_cam:
             visible = self._tag_in_image(env, box, sizes, camera_x, cam_y, camera_z, cam_tilt + cam_tilt_spread * self.tilt_frac,
-                                         tan_half_h, tan_half_v, head_uv, tag_half, max_tag_dist, tag_inset)
+                                         tan_half_h, tan_half_v, head_uv, tag_half, max_tag_dist, tag_inset,
+                                         self._read_prob(env, det_fail) if det_fail is not None else None)
         blind = blind_dist_range is not None
         if blind:
             # distance from the camera (head face) to the box footprint, in the box frame
@@ -204,27 +215,64 @@ class perceived_box_pose(ManagerTermBase):
         )
 
 
+    def _read_prob(self, env, det_fail):
+        """For :meth:`_tag_in_image`: per tag read probability from its edge margin and size [px], and the draws."""
+        n, dev = env.num_envs, env.device
+        if getattr(env, "_det_draw_step", None) != env.common_step_counter or env._det_draw.shape[0] != n:
+            env._det_draw_step = env.common_step_counter
+            env._det_draw = torch.rand(n, 5, device=dev)  # motion, then one per tag
+        draw = env._det_draw
+        focal = det_fail.get("focal", 920.0)
+        base = det_fail.get("base", 0.95)
+        e0, e1 = det_fail.get("edge", (0.4, 200.0))
+        pts = det_fail.get("size", ((110.0, 1.0), (140.0, 0.65), (200.0, 0.6), (260.0, 0.1)))
+        lo, hi = det_fail.get("motion_w0", (0.9, 2.0))
+        w0 = lo + (hi - lo) * self.blur_frac
+        wz = env.scene["robot"].data.root_ang_vel_b.torch[:, 2]
+        blur_ok = draw[:, 0] < torch.exp(-(wz / w0) ** 2)
+
+        def prob(margin, side):
+            m_px, s_px = focal * margin, focal * side
+            p = base * (e0 + (1.0 - e0) * (m_px / e1).clamp(0.0, 1.0))
+            f = torch.full_like(s_px, pts[0][1])
+            for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:]):
+                f = torch.where(s_px > x0, y0 + (y1 - y0) * ((s_px - x0) / (x1 - x0)).clamp(0.0, 1.0), f)
+            return p * f
+
+        return dict(prob=prob, draw=draw[:, 1:], blur_ok=blur_ok)
+
     @staticmethod
-    def _tag_in_image(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half, max_dist, inset=None):
+    def _tag_in_image(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half, max_dist, inset=None,
+                      fail=None):
         """Whether the RealSense reads a lid tag: per env, ``tilt`` [rad] is a tensor.
 
         ``inset`` None: one tag at the lid centre. Otherwise (stage 3m) four tags, one per lid corner, their centres
         ``inset`` [m] in from both lid edges (at the centre for lids too small for them); any one read is enough.
+        ``fail`` (from :meth:`_read_prob`): random detection failures on top of the geometry.
         """
         if inset is not None:
             half = 0.5 * box_sizes(env, sizes)[:, :2]
             off = (half - inset).clamp_min(0.0)
-            seen = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
-            for sx, sy in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)):
-                seen |= perceived_box_pose._one_tag(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv,
-                                                    tag_half, max_dist, (sx * off[:, 0], sy * off[:, 1]))
-            return seen
-        return perceived_box_pose._one_tag(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half,
-                                           max_dist, None)
+            offsets = [(sx * off[:, 0], sy * off[:, 1]) for sx, sy in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0))]
+        else:
+            offsets = [None]
+        seen = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        for k, o in enumerate(offsets):
+            ok, margin, side = perceived_box_pose._one_tag(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v,
+                                                           head_uv, tag_half, max_dist, o)
+            if fail is not None:
+                ok &= fail["draw"][:, k] < fail["prob"](margin, side)
+            seen |= ok
+        if fail is not None:
+            seen &= fail["blur_ok"]
+        return seen
 
     @staticmethod
     def _one_tag(env, box, sizes, cam_x, cam_y, cam_z, tilt, tan_h, tan_v, head_uv, tag_half, max_dist, offset):
-        """One lid tag read: its centre at ``offset`` (x, y tensors in the box frame, None = lid centre)."""
+        """One lid tag read by the geometry: its centre at ``offset`` (x, y tensors in the box frame, None = lid centre).
+
+        Returns (read, margin to the image border, mean side length), the last two in normalized image units.
+        """
         robot = env.scene["robot"]
         n = env.num_envs
         size = box_sizes(env, sizes)
@@ -252,7 +300,9 @@ class perceived_box_pose(ManagerTermBase):
             robot.data.root_quat_w.torch, torch.tensor([[cam_x, cam_y, cam_z]], device=env.device).expand(n, 3))
         faces = cam_w[:, 2] > top[:, 2] + 0.02
         near = (top - cam_w).norm(dim=1) < max_dist
-        return (in_img & ~under_head).all(dim=1) & faces & near
+        margin = torch.minimum(tan_h - u.abs(), tan_v - v.abs()).min(dim=1).values
+        side = torch.stack([u, v], dim=-1).diff(dim=1, append=torch.stack([u, v], dim=-1)[:, :1]).norm(dim=-1).mean(dim=1)
+        return (in_img & ~under_head).all(dim=1) & faces & near, margin, side
 
 
 def box_camera_occluded(env: ManagerBasedEnv) -> torch.Tensor:
@@ -527,6 +577,17 @@ def backward_speed(env, free: float = 0.05, robot_cfg=SceneEntityCfg("robot")) -
     box it had lost under the head). Use with a negative weight."""
     vx = env.scene[robot_cfg.name].data.root_lin_vel_b.torch[:, 0]
     return (-vx - free).clamp_min(0.0)
+
+
+def command_sign_flip(env, axes: tuple[int, ...] = (0, 1, 2)) -> torch.Tensor:
+    """Sign flips of the push commands (vx, vy, wz raw actions): sum of ``max(0, -a_t * a_t-1)``.
+
+    Stage 3q: on the real robot 3n switched vx between +0.6 and -0.3 m/s, vy between +-0.3 m/s and wz between +-1 rad/s
+    every 0.1-0.3 s; in the failed pushes the body then turned at 2-7 rad/s with 20-27 deg of roll or pitch (stumbles)
+    and tipped the low box. Use with a negative weight.
+    """
+    a, prev = env.action_manager.action[:, list(axes)], env.action_manager.prev_action[:, list(axes)]
+    return (-a * prev).clamp_min(0.0).sum(dim=1)
 
 
 def box_tilt_cost(env, free_deg: float = 5.0, box_cfg=SceneEntityCfg("box")) -> torch.Tensor:

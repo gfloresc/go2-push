@@ -37,6 +37,7 @@ from .pushing import (  # noqa: F401
     box_yaw_near_goal,
     box_yaw_progress,
     box_yaw_regress,
+    command_sign_flip,
     goal_distance_curriculum,
     goal_yaw_curriculum,
     low_posture_cost,

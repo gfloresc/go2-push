@@ -28,6 +28,8 @@ parser.add_argument("--seen_within", type=float, default=None, help="Success onl
 parser.add_argument("--pos_threshold", type=float, default=None, help="Goal position tolerance [m] (with --yaw_threshold_deg).")
 parser.add_argument("--max_vy", type=float, default=None, help="Limit the lateral speed the policy can command [m/s].")
 parser.add_argument("--aligned_frac", type=float, default=None, help="Fraction of episodes with the box starting aligned (3j).")
+parser.add_argument("--box_only", type=float, nargs=3, default=None, help="Only this box size (one of the training sizes) [m].")
+parser.add_argument("--mass", type=float, nargs=2, default=None, help="Box mass range [kg].")
 parser.add_argument("--video", type=str, default=None)
 parser.add_argument("--out", type=str, default=None)
 add_launcher_args(parser)
@@ -63,6 +65,18 @@ def main():
     if args_cli.seen_within is not None:
         env_cfg.terminations.success.params["seen_within"] = None if args_cli.seen_within < 0 else args_cli.seen_within
         ev["goal_yaw_offset"] = (-math.pi, math.pi)
+    if args_cli.box_only is not None:
+        only = [tuple(args_cli.box_only)]
+        env_cfg.scene.box.spawn.assets_cfg = [a for a in env_cfg.scene.box.spawn.assets_cfg
+                                              if max(abs(x - y) for x, y in zip(a.size, only[0])) < 1e-4]
+        assert len(env_cfg.scene.box.spawn.assets_cfg) == 1, "--box_only must be one of the training sizes"
+        for group in (env_cfg.observations.policy, env_cfg.observations.critic):
+            group.box_size.params["sizes"] = only
+            group.box.params["sizes"] = only
+        env_cfg.commands.box_goal.sizes = only
+        ev["sizes"] = only
+    if args_cli.mass is not None:
+        env_cfg.events.box_mass.params["mass_distribution_params"] = tuple(args_cli.mass)
     if args_cli.aligned_frac is not None:
         ev["aligned_frac"] = args_cli.aligned_frac
     if args_cli.video:
@@ -108,6 +122,13 @@ def main():
         covered_steps = torch.zeros(n, device=dev)  # blind camera: steps with the box covering the camera
         resights = torch.zeros(n, device=dev)  # ... and covered -> uncovered transitions (looks again)
         prev_cov = torch.zeros(n, device=dev)
+        seen_steps = torch.zeros(n, device=dev)  # steps with a fresh box reading
+        fast_steps = torch.zeros(n, device=dev)  # steps turning faster than 1 rad/s
+        # bend the push needs: angle between robot->box and box->goal at the start
+        rb = box.data.root_pos_w.torch[:, :2] - robot.data.root_pos_w.torch[:, :2]
+        bg = base.command_manager.get_term("box_goal").goal_w[:, :2] - box.data.root_pos_w.torch[:, :2]
+        bend = torch.atan2(rb[:, 0] * bg[:, 1] - rb[:, 1] * bg[:, 0], (rb * bg).sum(1)).abs()
+        flips, flip_n, prev_act = torch.zeros(3, device=dev), 0, None  # sign flips of vx, vy, wz (both |a| > 0.3)
         obs = env.get_observations()
         with torch.inference_mode():
             for step in range(int(base.max_episode_length)):
@@ -117,6 +138,12 @@ def main():
                 if args_cli.max_vy is not None:  # the raw action maps to vy in (-0.3, 0.3)
                     actions = actions.clone()
                     actions[:, 1] = actions[:, 1].clamp(-args_cli.max_vy / 0.3, args_cli.max_vy / 0.3)
+                a3 = actions[:, :3].clamp(-1.0, 1.0)
+                if prev_act is not None:
+                    big = (a3.abs() > 0.3) & (prev_act.abs() > 0.3)
+                    flips += ((a3 * prev_act < 0) & big & ~done.unsqueeze(1)).float().sum(0)
+                    flip_n += int((~done).sum())
+                prev_act = a3.clone()
                 obs, _, dones, _ = env.step(actions)
                 yaw_now = box_yaw()
                 d_yaw = (yaw_now - prev_yaw + math.pi) % (2 * math.pi) - math.pi
@@ -133,6 +160,8 @@ def main():
                     cmd_n += int(pushing.sum())
                 cov = getattr(base, "box_camera_occluded", torch.zeros(n, device=dev))
                 covered_steps += cov * ~done
+                seen_steps += (getattr(base, "box_time_since_seen", torch.ones(n, device=dev)) == 0).float() * ~done
+                fast_steps += (robot.data.root_ang_vel_b.torch[:, 2].abs() > 1.0).float() * ~done
                 resights += ((prev_cov > 0) & (cov == 0) & ~done & ~dones.bool()).float()
                 prev_cov = cov.clone()
                 res["body"] = torch.where(done, res["body"], torch.maximum(res["body"], body.float()))
@@ -161,6 +190,8 @@ def main():
         out = args_cli.out or os.path.join(os.path.dirname(os.path.abspath(args_cli.checkpoint)), "eval_push.json")
         res["covered_frac"] = covered_steps / (res["time"] / base.step_dt).clamp_min(1.0)
         res["resights"] = resights
+        steps = (res["time"] / base.step_dt).clamp_min(1.0)
+        res["seen_frac"], res["fast_frac"], res["bend"] = seen_steps / steps, fast_steps / steps, bend
         res["start_yaw"], res["turn"] = start_yaw, turn
         rows = [{"size": sizes[i].tolist(), "mass": float(mass[i]), "start_dist": float(start_dist[i]),
                  **{k: float(v[i]) for k, v in res.items()}} for i in range(n)]
@@ -175,7 +206,8 @@ def main():
                     f"falls {100 * res['fell'][sel].mean():.1f}% | tipped {100 * res['tipped'][sel].mean():.1f}% | "
                     f"body contact {100 * res['body'][sel].mean():.1f}% | camera covered {100 * res['covered_frac'][sel].mean():.0f}% "
                     f"| looks again {res['resights'][sel].mean():.1f} | box turned {math.degrees(res['turn'][ss].mean()):.0f} deg "
-                    f"(needed {math.degrees(res['start_yaw'][ss].mean()):.0f})")
+                    f"(needed {math.degrees(res['start_yaw'][ss].mean()):.0f}) | box seen {100 * res['seen_frac'][sel].mean():.0f}% "
+                    f"| turning >1 rad/s {100 * res['fast_frac'][sel].mean():.0f}%")
 
         print(line(torch.ones_like(s), "all"))
         for k, name in ((2, "height"), (1, "width"), (0, "depth")):
@@ -198,6 +230,8 @@ def main():
         far = start_dist > 2.0
         print(line(far, "goal > 2 m"))
         print(line(start_yaw < math.radians(15.0), "starts aligned"))
+        for lo, hi in ((0, 10), (10, 30), (30, 60), (60, 180)):
+            print(line((bend >= math.radians(lo)) & (bend < math.radians(hi)), f"bend {lo}-{hi} deg"))
         fails = ~s & ~(res["fell"] > 0) & ~(res["tipped"] > 0)
         print(f"[EVAL] other failures (time out): {100 * fails.float().mean():.1f}%, their final box-goal distance "
               f"{res['final_dist'][fails].mean() if fails.any() else float('nan'):.2f} m")
@@ -207,6 +241,9 @@ def main():
             print(f"[EVAL] commands while the head pushes the box (mean +- std): vx {m[0]:.2f}+-{sd[0]:.2f} m/s, "
                   f"vy {m[1]:+.2f}+-{sd[1]:.2f}, wz {m[2]:+.2f}+-{sd[2]:.2f} rad/s, h {m[3]:.3f}+-{sd[3]:.3f} m, "
                   f"pitch {math.degrees(m[4]):+.1f}+-{math.degrees(sd[4]):.1f} deg (nose down > 0)")
+        if flip_n:
+            fr = flips / (flip_n * base.step_dt)
+            print(f"[EVAL] command sign flips per second: vx {fr[0]:.2f}, vy {fr[1]:.2f}, wz {fr[2]:.2f}")
         if part_steps is not None:
             # PhysX keeps the filter order; Newton orders the columns by body index
             names = BOX_BODY_PARTS if "physx" in " ".join(hydra_args) else [f"body{j}" for j in range(len(part_steps))]

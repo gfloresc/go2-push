@@ -27,6 +27,11 @@ parser.add_argument("--video", type=str, required=True)
 parser.add_argument("--finish", action="store_true", help="After the goal: brake, back off and stand up (push_finish.py).")
 parser.add_argument("--back_speed", type=float, default=0.3)
 parser.add_argument("--back_s", type=float, default=1.6, help="0.3 m/s for 1.6 s backs off ~40 cm.")
+parser.add_argument("--seed", type=int, default=None, help="Same seed = same episodes (box mass, start poses) for every policy.")
+parser.add_argument("--box_only", type=float, nargs=3, default=None,
+                    help="Only this box size (one of the training sizes) [m]. With several sizes the spawned box of an env "
+                         "does not always match the size the task assigns to it.")
+parser.add_argument("--mass", type=float, nargs=2, default=None, help="Box mass range [kg].")
 parser.add_argument("--plain", action="store_true", help="No captions or title card; episode info goes to <video>.json.")
 parser.add_argument("--title", type=str, default="Política jerárquica RL (empuje 10 Hz + locomoción 50 Hz), etapa 3e")
 add_launcher_args(parser)
@@ -99,11 +104,25 @@ def main():
     env_cfg, agent_cfg = resolve_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
     boxes = [int(b) for b in args_cli.boxes.split(",")]
     env_cfg.scene.num_envs = max(27, max(boxes) + 1)
+    if args_cli.seed is not None:
+        env_cfg.seed = args_cli.seed
     env_cfg.scene.env_spacing = 20.0  # keep neighbours out of the shot
     env_cfg.curriculum = None
     ev = env_cfg.events.reset_box_and_goal.params
     ev["goal_distance"], ev["rel_out_of_view"] = (1.5, 3.0), 0.0
     ev["goal_yaw_offset"] = (-math.pi, math.pi)
+    if args_cli.box_only is not None:  # as in eval_push.py
+        only = [tuple(args_cli.box_only)]
+        env_cfg.scene.box.spawn.assets_cfg = [a for a in env_cfg.scene.box.spawn.assets_cfg
+                                              if max(abs(x - y) for x, y in zip(a.size, only[0])) < 1e-4]
+        assert len(env_cfg.scene.box.spawn.assets_cfg) == 1, "--box_only must be one of the training sizes"
+        for group in (env_cfg.observations.policy, env_cfg.observations.critic):
+            group.box_size.params["sizes"] = only
+            group.box.params["sizes"] = only
+        env_cfg.commands.box_goal.sizes = only
+        ev["sizes"] = only
+    if args_cli.mass is not None:
+        env_cfg.events.box_mass.params["mass_distribution_params"] = tuple(args_cli.mass)
     succ = env_cfg.terminations.success.params
     succ["yaw_threshold"], succ["pos_threshold"] = math.radians(args_cli.yaw_threshold_deg), args_cli.pos_threshold
     if args_cli.finish:  # the goal is detected here, so the episode goes on after it
@@ -132,6 +151,8 @@ def main():
         frames, summary = [], []
         with torch.inference_mode():
             for r, k in enumerate(boxes):
+                if args_cli.seed is not None:  # each round starts from the same random state whatever happened before
+                    torch.manual_seed(args_cli.seed + r), np.random.seed(args_cli.seed + r)
                 obs, _ = env.reset()
                 sx, sy, sz = base.command_manager.get_term("box_goal").box_size[k].tolist()
                 top = f"Caja {r + 1}/{len(boxes)}:  {100 * sx:.0f} × {100 * sy:.0f} × {100 * sz:.0f} cm,  {mass[k]:.1f} kg"

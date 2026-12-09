@@ -41,7 +41,8 @@ PUSH_ACTION_RANGES = np.array([(-0.3, 0.6), (-0.3, 0.3), (-1.0, 1.0), (0.14, 0.3
 CAM_HALF_FOV, CAM_RANGE, MAX_UNSEEN_TIME = np.radians(60.0), 3.0, 3.0
 CAM_X, CAM_Z, CAM_BLIND_DIST, CAM_TOP_MARGIN = 0.213, 0.18, 0.21, 0.04
 # after the goal (go2_deploy.push.FinishSequence)
-FINISH_BRAKE_S, FINISH_BACK_SPEED, FINISH_BACK_DIST, FINISH_BACK_MAX_S, FINISH_SETTLE_S = 1.0, 0.3, 0.40, 3.0, 2.0
+FINISH_BRAKE_S, FINISH_BACK_SPEED, FINISH_BACK_DIST, FINISH_BACK_MAX_S, FINISH_SETTLE_S = 1.0, 0.3, 0.40, 3.0, 0.3
+FINISH_RISE_S = 1.0  # height and pitch ramp back to nominal (a step shook the legs on the real robot)
 # success tolerances of the evaluation
 GOAL_POS_TOL, GOAL_YAW_TOL = 0.10, np.radians(8.0)
 
