@@ -303,6 +303,10 @@ def main():
                                       f"score {ans['score']:.2f}, goal in the start frame ({goal[0]:.2f}, {goal[1]:.2f}, "
                                       f"{math.degrees(goal[2]):.0f} deg)")
                         print(f"[RUN] room map{reloc_info}", flush=True)
+                        # the errors of this step were taken to the placeholder goal (0, 0): with no box estimate yet
+                        # (box at 0, 0) that read as "at the goal" and ended the push at once
+                        e_pos = e_pos_est = math.hypot(box_est[0] - goal[0], box_est[1] - goal[1])
+                        e_yaw = e_yaw_est = box_yaw_error(box_est[2], goal[2], args.box)
                     if tag_rx is not None and (args.no_home or home_seen == 0):
                         # the goal frame starts where the push starts: forget the walking done while the robot was
                         # carried, turned or put on its mark before A (it had turned the frame by up to 96 deg)
