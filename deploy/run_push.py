@@ -73,6 +73,8 @@ def main():
     p.add_argument("--goal_map", type=float, nargs=3, default=None, metavar=("X", "Y", "YAW"),
                    help="goal in the room map (needs --lio and the bridge started with ROOM_MAP): the robot relocalizes "
                         "when the policy starts, so it can start anywhere")
+    p.add_argument("--keep_box_yaw", action="store_true",
+                   help="position only: the goal yaw given to the policy is always the box's current yaw")
     p.add_argument("--max_vy", type=float, default=None, help="limit the lateral speed the push policy asks for [m/s]")
     p.add_argument("--max_wz", type=float, default=None, help="limit the turn rate the push policy asks for [rad/s]")
     p.add_argument("--max_dcmd", type=float, nargs=3, default=None, metavar=("DVX", "DVY", "DWZ"),
@@ -151,6 +153,7 @@ def main():
     reloc_info = ""
     push = PushPolicy(args.push_policy, args.box, goal)
     push.goal = goal
+    push.keep_box_yaw = args.keep_box_yaw
     ctrl = Go2Controller(args.policy)
     ctrl.start()
     ctrl.wait_for_state()

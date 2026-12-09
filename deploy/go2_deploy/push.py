@@ -69,6 +69,10 @@ class PushPolicy:
     def reset(self):
         self.last_action = np.zeros(5, dtype=np.float32)
         self.last_seen = None  # world (x, y, yaw) of the box
+        # the policy always chases a goal yaw (trained from stage 3b with 8 deg); True sets it to the box's own yaw
+        # every step so it only pushes to the position. Real runs: near the goal it turned hard both ways to rotate
+        # the box although --yaw_tol 180 ignores the yaw, lost the box under its head and tipped
+        self.keep_box_yaw = False
         self.time_since_seen = C.MAX_UNSEEN_TIME
         self.attached, self.attached_rel = False, None
         self.hist = None
@@ -90,6 +94,8 @@ class PushPolicy:
             c, s = math.cos(robot_yaw), math.sin(robot_yaw)
             self.last_seen = np.array([robot_xy[0] + c * rx - s * ry, robot_xy[1] + s * rx + c * ry, wrap(robot_yaw + rd)])
         self.time_since_seen = 0.0 if visible else min(self.time_since_seen + C.PUSH_DT, C.MAX_UNSEEN_TIME)
+        if self.keep_box_yaw:  # position only: the box already has the yaw asked for, nothing to turn
+            self.goal[2] = self.last_seen[2]
         sx, sy = to_yaw_frame(self.last_seen[:2], robot_xy, robot_yaw)
         sd = wrap(self.last_seen[2] - robot_yaw)
         gx, gy = to_yaw_frame(self.goal[:2], robot_xy, robot_yaw)
