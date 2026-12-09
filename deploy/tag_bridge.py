@@ -110,6 +110,8 @@ def main():
     p.add_argument("--refine", default="apriltag", choices=["apriltag", "subpix"], help="corner refinement (Jetson: subpix)")
     p.add_argument("--dev", default="/dev/video4")
     p.add_argument("--fps", type=int, default=15)
+    p.add_argument("--threads", type=int, default=2,
+                   help="OpenCV threads: leave Jetson cores to the 50 Hz control loop (all 4: LowState went stale)")
     p.add_argument("--exposure", type=int, default=None, help="manual exposure [100 us units] (default auto)")
     p.add_argument("--gain", type=int, default=None)
     p.add_argument("--fx", type=float, default=920.0)
@@ -122,6 +124,7 @@ def main():
     args = p.parse_args()
 
     extra = (f" --exposure {args.exposure}" if args.exposure is not None else "") + (f" --gain {args.gain}" if args.gain is not None else "")
+    cv2.setNumThreads(args.threads)
     proc = launch(args.port, args.dev, args.fps, extra) if args.launch else None
     out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     det, writer = None, None

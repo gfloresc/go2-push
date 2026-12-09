@@ -61,16 +61,25 @@ def cb_scan(m):
 
 node.create_subscription(Odometry, "/Odometry", cb, 50)
 if reloc is not None:
-    node.create_subscription(PointCloud2, "/cloud_registered_body", cb_scan, 20)
+    # scans are taken only on request (2.2 s), not all the time: parsing them continuously took the Jetson CPU the
+    # 50 Hz control loop needs (LowState went 100+ ms stale)
     req = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     req.bind(("127.0.0.1", PORT + 1))
     req.setblocking(False)
+    pending = {"who": None, "t0": 0.0, "sub": None}
 
     def serve():
-        try:
-            _, who = req.recvfrom(64)
-        except BlockingIOError:
+        if pending["who"] is None:
+            try:
+                _, who = req.recvfrom(64)
+            except BlockingIOError:
+                return
+            reloc.scans.clear()
+            pending.update(who=who, t0=time.time(), sub=node.create_subscription(PointCloud2, "/cloud_registered_body", cb_scan, 20))
             return
+        if time.time() - pending["t0"] < 2.2:
+            return
+        node.destroy_subscription(pending["sub"])
         t0 = time.time()
         try:
             ans = reloc.relocalize()
@@ -78,7 +87,8 @@ if reloc is not None:
         except Exception as e:  # noqa: BLE001  (answer instead of leaving run_push waiting)
             ans = {"error": repr(e)}
         ans["compute_s"] = time.time() - t0
-        req.sendto(json.dumps(ans).encode(), who)
+        req.sendto(json.dumps(ans).encode(), pending["who"])
+        pending["who"] = None
         print(f"[RELOC] {json.dumps({k: v for k, v in ans.items() if k not in ('R_mw',)})}", flush=True)
 
     node.create_timer(0.05, serve)
