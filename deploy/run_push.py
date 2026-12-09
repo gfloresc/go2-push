@@ -38,7 +38,7 @@ from go2_deploy.locomotion import projected_gravity
 from go2_deploy.mocap import MocapReceiver
 from go2_deploy.odometry import LegOdometry, quat_to_matrix
 from go2_deploy import tags as TG
-from go2_deploy.push import FinishSequence, PushPolicy, box_yaw_error, camera_model, to_yaw_frame, yaw_from_quat
+from go2_deploy.push import FinishSequence, PushPolicy, box_yaw_error, camera_model, to_yaw_frame, wrap, yaw_from_quat
 from go2_deploy.lio_link import LioReceiver, map_goal_to_frame
 from go2_deploy.tag_link import TagReceiver
 from run_loco import ROOT, release_sport_mode, remote
@@ -328,6 +328,20 @@ def main():
                         # the goal frame starts where the push starts: forget the walking done while the robot was
                         # carried, turned or put on its mark before A (it had turned the frame by up to 96 deg)
                         odom.set_pose(np.zeros(2), 0.0)
+                        # this step's pose and box readings are still in the old frame (the goal already is in the
+                        # new one): move them over, or the first observation puts the goal where the old frame says.
+                        # Real run: robot re-placed and turned after START -> goal seen 77 deg off at the first step,
+                        # full-speed sideways command, box lost
+                        c_o, s_o = math.cos(robot_yaw), math.sin(robot_yaw)
+
+                        def to_new(p):
+                            d = np.asarray(p[:2], dtype=np.float64) - robot_xy
+                            return np.array([c_o * d[0] + s_o * d[1], -s_o * d[0] + c_o * d[1], wrap(p[2] - robot_yaw)])
+                        if box_tag_meas is not None:
+                            box_tag_meas = to_new(box_tag_meas)
+                        if push.last_seen is not None:
+                            push.last_seen = to_new(push.last_seen)
+                        robot_xy, robot_yaw = np.zeros(2), 0.0
                     if lio_rx is not None:
                         print(f"[RUN] LiDAR odometry {'on' if lio_rx.reset() else 'NOT AVAILABLE (leg odometry)'}"
                               f" (last pose {lio_rx.age():.2f} s ago)", flush=True)
