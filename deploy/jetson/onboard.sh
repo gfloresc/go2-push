@@ -9,7 +9,7 @@
 cd "$(dirname "$0")/.."
 halt() {  # stop the loop, then the push program (SIGINT: damps and saves its log), then the camera; wait for them
   pkill -f "[r]un_push_loop.sh"; pkill -INT -f "[r]un_push.py"
-  for i in $(seq 10); do pgrep -f "[r]un_push.py" > /dev/null || break; sleep 1; done; pkill -9 -f "[r]un_push.py"
+  for i in $(seq 15); do pgrep -f "[r]un_push.py" > /dev/null || break; sleep 1; done; pkill -9 -f "[r]un_push.py"
   pkill -INT -f "[t]ag_bridge.py --local"
   for i in $(seq 5); do pgrep -f "[t]ag_bridge.py --local" > /dev/null || break; sleep 1; done; pkill -9 -f "[t]ag_bridge.py --local"
   ./lidar/lio.sh stop > /dev/null

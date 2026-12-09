@@ -15,6 +15,7 @@ down gently, B damps (latched, emergency: the robot drops), left stick = vx/vy, 
 
 import argparse
 import os
+import signal
 import struct
 import sys
 import time
@@ -77,6 +78,10 @@ def release_sport_mode():
 
 
 def main():
+    # stopping the program (SIGINT, SIGTERM) lies the robot down: started in the background (onboard.sh) SIGINT comes
+    # ignored and the program was killed 10 s later with the robot left standing on its last command
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     p = argparse.ArgumentParser()
     p.add_argument("--sim", action="store_true", help="unitree_mujoco: DDS domain 1 on lo")
     p.add_argument("--iface", type=str, default=None, help="robot network interface (DDS domain 0)")
