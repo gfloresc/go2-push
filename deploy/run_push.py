@@ -304,7 +304,12 @@ def main():
                             # to +-180 deg): ask for the yaw it has when pushed straight there (box -> goal), as with
                             # --goal 2 0 0 and the box in front. Real run: a 29 deg goal yaw made it turn hard with the
                             # box under its head and it tripped on it
-                            src = box_est[:2] if push.last_seen is not None else robot_xy
+                            # the goal is in the body frame at this step; the box estimate is still in the odometry
+                            # frame (reset to the body just below): bring it to the body frame first
+                            src = np.zeros(2)
+                            if push.last_seen is not None:
+                                d, c_r, s_r = box_est[:2] - robot_xy, math.cos(robot_yaw), math.sin(robot_yaw)
+                                src = np.array([c_r * d[0] + s_r * d[1], -s_r * d[0] + c_r * d[1]])
                             goal[2] = math.atan2(goal[1] - src[1], goal[0] - src[0])
                         reloc_info = (f", relocalized at ({body[0]:.2f}, {body[1]:.2f}, {math.degrees(body[2]):.0f} deg) "
                                       f"score {ans['score']:.2f}, goal in the start frame ({goal[0]:.2f}, {goal[1]:.2f}, "
