@@ -73,6 +73,11 @@ def main():
     p.add_argument("--goal_map", type=float, nargs=3, default=None, metavar=("X", "Y", "YAW"),
                    help="goal in the room map (needs --lio and the bridge started with ROOM_MAP): the robot relocalizes "
                         "when the policy starts, so it can start anywhere")
+    p.add_argument("--max_vy", type=float, default=None, help="limit the lateral speed the push policy asks for [m/s]")
+    p.add_argument("--max_wz", type=float, default=None, help="limit the turn rate the push policy asks for [rad/s]")
+    p.add_argument("--max_dcmd", type=float, nargs=3, default=None, metavar=("DVX", "DVY", "DWZ"),
+                   help="largest change of (vx, vy, wz) per push step (0.1 s). Real runs with the goal to a side: full "
+                        "forward + full sideways + full turn at once, flipping sideways in one step, tipped the robot")
     p.add_argument("--min_reloc_score", type=float, default=0.6, help="refuse to push below this map match score")
     p.add_argument("--mocap_port", type=int, default=9870)
     p.add_argument("--timeout", type=float, default=50.0, help="episode length used in training [s]")
@@ -125,6 +130,18 @@ def main():
     if tag_rx is not None and box_tags is None:
         sys.exit(f"no tag is assigned to a {args.box} box (go2_deploy/tags.py BOX_TAGS)")
     tilt = {} if args.cam_tilt is None else {"tilt": math.radians(args.cam_tilt)}
+    def limit(cmd, prev):
+        """--max_vy, --max_wz, --max_dcmd on the push policy's command (the policy still sees its own raw action)."""
+        cmd = np.array(cmd, dtype=np.float64)
+        if args.max_vy is not None:
+            cmd[1] = np.clip(cmd[1], -args.max_vy, args.max_vy)
+        if args.max_wz is not None:
+            cmd[2] = np.clip(cmd[2], -args.max_wz, args.max_wz)
+        if args.max_dcmd is not None:
+            d = np.array(args.max_dcmd)
+            cmd[:3] = np.clip(cmd[:3], np.asarray(prev[:3]) - d, np.asarray(prev[:3]) + d)
+        return cmd
+
     if (args.goal is None) == (args.goal_map is None):
         sys.exit("give either --goal or --goal_map")
     if args.goal_map is not None and args.lio is None:
@@ -422,7 +439,7 @@ def main():
                         obs = push.observation(robot_xy, robot_yaw, box_tag_meas, covered and box_tag_meas is None,
                                                vel_b, gyro, projected_gravity(quat))
                         seen, box_tag_meas = box_tag_meas is not None, None
-                        ctrl.set_command(push(obs))
+                        ctrl.set_command(limit(push(obs), ctrl.command))
                         log.append(dict(t=now - t_push, wall=time.time(), obs=obs, raw=push.last_action.copy(), cmd=ctrl.command.copy(),
                                         robot=robot, box=box, e_pos=e_pos, e_yaw=e_yaw, odom_xy=est_xy, odom_yaw=est_yaw,
                                         odom_vel=est_vel, true_vel=quat_rotate_inverse(robot[3:7], vel_w), stance=odom.n_stance,
@@ -436,7 +453,7 @@ def main():
                         first = push.last_seen is None
                         obs = push.observation(robot_xy, robot_yaw, box_est if visible or first else None, covered,
                                                vel_b, gyro, projected_gravity(quat))
-                        ctrl.set_command(push(obs))
+                        ctrl.set_command(limit(push(obs), ctrl.command))
                         log.append(dict(t=now - t_push, wall=time.time(), obs=obs, raw=push.last_action.copy(), cmd=ctrl.command.copy(),
                                         robot=robot, box=box, e_pos=e_pos, e_yaw=e_yaw, odom_xy=est_xy, odom_yaw=est_yaw,
                                         odom_vel=est_vel, true_vel=quat_rotate_inverse(robot[3:7], vel_w), stance=odom.n_stance))
