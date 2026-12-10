@@ -1,116 +1,154 @@
-# go2_push
+<div align="center">
 
-An installable downstream Isaac Lab task package with a standard uv `src` layout.
+# HeadPush
 
-No tasks are registered yet. Add task packages under `src/go2_push/tasks` and register them with Gymnasium.
+### Sim-to-Real Reinforcement Learning for Animal-Inspired Quadruped Manipulation
 
+**Gerardo Flores**<sup>1</sup> &nbsp;·&nbsp; **Abraham Rodríguez-Mata**<sup>2</sup>
 
-## Installation
+<sup>1</sup> RAPTOR Lab, Texas A&M International University &nbsp;&nbsp; <sup>2</sup> Tecnológico Nacional de México / IT Chihuahua
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then create the project environment. The default
-environment uses the Newton backend and does not install Isaac Sim:
+[![Video](https://img.shields.io/badge/Video-YouTube-c4302b?logo=youtube&logoColor=white)](https://youtu.be/b5NFDSQmg8I)
+[![Isaac Lab](https://img.shields.io/badge/Isaac%20Lab-3.0-76b900?logo=nvidia&logoColor=white)](https://isaac-sim.github.io/IsaacLab/)
+[![MuJoCo](https://img.shields.io/badge/sim2sim-MuJoCo-1f6feb)](https://mujoco.org/)
+[![License](https://img.shields.io/badge/License-BSD--3--Clause-555)](LICENSE)
+
+<a href="https://youtu.be/b5NFDSQmg8I"><img src="docs/readme/teaser.jpg" width="85%" alt="HeadPush video: click to watch on YouTube"></a>
+
+*Click the image to watch the 3-minute video.*
+
+</div>
+
+---
+
+A dog moves a ball by nudging it with its nose. **HeadPush** teaches a Unitree Go2 quadruped to do the same with
+boxes: it pushes them to a goal position and heading **using only its head**, with no arm, gripper or tool. The policy is trained
+entirely in simulation and runs on the real robot without any fine-tuning.
+
+<div align="center">
+<img src="docs/readme/real_push.gif" width="60%" alt="Real Go2 pushing a box to the goal with its head">
+<br><em>Real robot, 2× speed. The policy sees the box only through AprilTags read by the head camera.</em>
+</div>
+
+## Highlights
+
+- **Manipulation without an arm.** A legged robot can move objects with its own body, avoiding the weight, cost and power of a manipulator.
+- **Hierarchical control.** A *push policy* (10 Hz) decides how the body should move, and a frozen *locomotion policy* (50 Hz) turns that into joint targets for a PD loop.
+- **Only what the robot can measure.** The policy sees the box pose from tags read by the onboard camera, its own pose from LiDAR, and its velocity. When the box leaves the field of view, as it does at contact, its last pose is carried forward with odometry.
+- **Zero-shot sim-to-real.** It is trained with PPO in Isaac Lab over thousands of randomized worlds, checked in MuJoCo with the exact deployment code, and copied to the robot unchanged.
+
+## Method
+
+<div align="center">
+<img src="docs/readme/method.jpg" width="95%" alt="Observation, policies and training objective">
+</div>
+
+| Layer | Rate | Input | Output |
+|---|---|---|---|
+| Push policy $\pi_\theta$ | 10 Hz | box pose estimate and in-view flag, goal pose, body velocity, gravity, last commands (83) | body command $(v_x, v_y, \omega_z, h, \theta)$ |
+| Locomotion policy $\pi_\text{loco}$ | 50 Hz | proprioception + body command | 12 joint targets |
+| PD loop | 200 Hz | joint targets | motor torques |
+
+The reward pays for moving the box toward the goal and for keeping it in front of the head. It penalizes touching the box with
+the trunk or legs, letting it slip sideways, and jerky commands. Box size, mass (0.15–5 kg), friction, center of mass, tag
+detection failures, noise and latency change every episode.
+
+<div align="center">
+<img src="docs/readme/training.jpg" width="70%" alt="Training in Isaac Lab">
+<br><em>Isaac Lab, 2048 robots in parallel: first walking on command (top), then pushing (bottom).</em>
+</div>
+
+## Results
+
+<div align="center">
+<img src="docs/readme/sim_vs_real.jpg" width="95%" alt="MuJoCo with the deployment code next to the real robot">
+<br><em>The same code in MuJoCo (left, rendered camera with the same tag detector) and on the real Go2 (right).</em>
+</div>
+
+<br>
+
+**From simulation to the robot:** push policy 3n, 23 × 23 × 9 cm box, a 2 m push, nothing retuned between rows.
+
+| Where | Trials | Success | Final error |
+|---|:---:|:---:|:---:|
+| Isaac Lab, ideal box detection | 960 | 99.7 % | 7.6 cm (median) |
+| Isaac Lab, tag failures measured on the robot | 960 | 97.3 % | 7.3 cm (median) |
+| MuJoCo, deployment code and rendered camera | 4 | 4/4 | 2.6–9.9 cm |
+| **Real Go2**, seven trials in a row | 7 | **7/7** | 7 cm (mean) |
+
+**Harder tests on the real robot:** push policy 3r, one checkpoint for every trial.
+
+| Test | Success |
+|---|:---:|
+| Goals to the side (10° to 39°), picked on a LiDAR map of the room | 8/10 |
+| Box out of view at the start: the robot turns, finds it in about 1 s, and pushes | 2/2 |
+| Bigger box, 52 × 31 × 21 cm | 3/3 |
+| Wicker basket whose size is never given to the robot | 2/3 |
+| **Total** | **15/18** |
+
+Success means the box ends within 10 cm of the goal, confirmed by three consecutive onboard tag readings.
+
+## Hardware
+
+| Component | Details |
+|---|---|
+| Robot | Unitree Go2 EDU, low-level joint control through `unitree_sdk2` |
+| Box perception | Intel RealSense D435i on the head, AprilTag 36h11 on the box |
+| Localization | Livox Mid-360 with FAST-LIO2 odometry and relocalization on a room map |
+| Compute | NVIDIA Jetson Orin NX, onboard: perception, both policies and the control loop |
+
+Everything that runs on the robot is our own code. Only the motor drivers come from Unitree.
+
+## Repository
+
+```
+src/go2_push/tasks/locomotion   Isaac Lab task: command-following locomotion with height and pitch
+src/go2_push/tasks/push         Isaac Lab task: head pushing (Go2Push-Push*-Flat-v0 variants)
+policies/                       exported locomotion and push policies (.pt / .onnx); push 3n and 3r ran the real tests
+deploy/                         robot and MuJoCo deployment: controller, ONNX inference, tag detector, LiDAR, Jetson scripts
+scripts/                        evaluation, policy export, demo videos and the paper video
+docs/                           AprilTag sheets, sensor measurements, experiment plans and results
+```
+
+## Getting started
+
+The project is an Isaac Lab 3.0 extension managed with [uv](https://docs.astral.sh/uv/). It uses the Newton backend, so
+Isaac Sim is not required.
 
 ```bash
-uv sync
+uv sync                                    # create the environment (edit [tool.uv.sources] if Isaac Lab lives elsewhere)
+uv run isaaclab list_envs                  # list the Go2Push-* tasks
 ```
 
-This project's `pyproject.toml` uses editable relative paths to an Isaac Lab source checkout. Update
-`[tool.uv.sources]` if either directory moves.
-
-The project forwards every optional extra declared by the Isaac Lab package used to create it, including physics,
-rendering, visualizer, RL, teleoperation, and development features. Inspect `pyproject.toml` for the complete list and
-pass each required extra to `uv run`:
+**Train** headless. Locomotion first, then pushing on top of the frozen locomotion policy:
 
 ```bash
-# Standalone OV PhysX
-uv run --extra ovphysx isaaclab random_agent --task <TASK_NAME> physics=ovphysx
-
-# Isaac Sim with PhysX and RTX rendering
-uv run --extra isaacsim isaaclab random_agent --task <TASK_NAME> physics=isaacsim_physx
-
-# Isaac Sim with the Rerun visualizer
-uv run --extra isaacsim --extra rerun isaaclab random_agent --task <TASK_NAME> --viz rerun
+uv run --extra rsl-rl isaaclab train --task Go2Push-Loco-Flat-Stance-v0 --num_envs 4096
+uv run --extra rsl-rl isaaclab train --task Go2Push-PushSmooth-Flat-v0  --num_envs 2048
 ```
 
-The `all` extra forwards Isaac Lab's `all` selection. The `ov` extra installs both the `ovphysx` and `ovrtx` runtimes;
-you can also select either independently. Commit `pyproject.toml` and `uv.lock` so collaborators use the same
-environment.
-
-## Run the tasks
-
-After registering a task, list it with:
+**Export** a push policy for deployment:
 
 ```bash
-uv run isaaclab list_envs --show_presets
+uv run --extra rsl-rl python scripts/export_push_policy.py <run>/model.pt policies/<name> --num_obs 83
 ```
 
-## Project structure
+**Sim-to-sim** in MuJoCo with the same code that runs on the robot, then **deploy** on the Go2 EDU. Both are covered step by
+step in [`deploy/README.md`](deploy/README.md).
 
-Add task packages under `src/go2_push/tasks`. Import each task package from that directory so its Gymnasium
-registrations load through the project's `isaaclab.tasks` entry point.
+## Citation
 
-## Project assets
+The paper is in preparation. Until then, please cite the video:
 
-Keep project-owned USD files and related data under `src/go2_push/assets/data`. The asset module exposes a
-stable path that works from an editable checkout and an installed wheel:
-
-```python
-from go2_push.assets import GO2_PUSH_ASSETS_DIR
-
-robot_usd_path = GO2_PUSH_ASSETS_DIR / "robots" / "my_robot.usd"
+```bibtex
+@misc{flores2026headpush,
+  title        = {HeadPush: Sim-to-Real Reinforcement Learning for Animal-Inspired Quadruped Manipulation},
+  author       = {Flores, Gerardo and Rodr{\'i}guez-Mata, Abraham},
+  year         = {2026},
+  howpublished = {\url{https://youtu.be/b5NFDSQmg8I}}
+}
 ```
 
-Keep asset configuration in the `go2_push.assets` package and pass `str(robot_usd_path)` to configuration fields that
-expect a string. USD files are configured for Git LFS by the project's `.gitattributes`; install Git LFS before adding
-large binary assets.
+## License
 
-## Development
-
-Run the registration test and code-quality checks through the project environment:
-
-```bash
-uv run pytest
-uv run pre-commit run --all-files
-```
-
-The test helpers under `source/isaaclab_tasks/test` in the Isaac Lab repository are not part of the installed
-`isaaclab_tasks` package. Keep test fixtures in this project and use public Isaac Lab APIs. If you copy
-`env_test_utils.py`, it becomes vendored code whose upstream changes you must track.
-
-To configure VS Code or Cursor, run the `setup_python_env` task or invoke its command directly:
-
-```bash
-uv run isaaclab --editor
-```
-
-The setup command selects the active interpreter and writes a git-ignored `pyrightconfig.json`. The resulting
-configuration inherits the project's checked-in Pyright settings and adds the Isaac Sim extensions, project `src` root,
-and any Isaac Lab packages discovered in the active Python environment. This supports both Pylance in VS Code and
-basedpyright in Cursor.
-
-In VS Code, use Pylance and select the interpreter that ran the setup command. In Cursor, install the
-[basedpyright extension](https://marketplace.visualstudio.com/items?itemName=detachhead.basedpyright) instead of
-Pylance, select the same interpreter, and reload the window. Both language servers read `pyrightconfig.json`.
-
-When using the `isaacsim` extra, include it while generating the editor configuration so the command can discover the
-Isaac Sim installation:
-
-```bash
-uv run --extra isaacsim isaaclab --editor
-```
-
-For an Isaac Sim binaries installation that is not available in the project environment, provide its path explicitly:
-
-```bash
-# Linux
-uv run isaaclab --editor --isaac_path <isaac-sim-path>
-
-# Windows
-uv run isaaclab --editor --isaac_path <isaac-sim-path>
-```
-
-## Troubleshooting
-
-If Pylance or basedpyright cannot resolve modules, confirm that the selected interpreter matches the one used to run the
-setup command, then reload the editor window. To add a missing extension or reduce indexing memory, edit the `extraPaths`
-array in the root `pyrightconfig.json`; remove simulator extension directories that the project does not use.
+BSD-3-Clause. See [LICENSE](LICENSE).
