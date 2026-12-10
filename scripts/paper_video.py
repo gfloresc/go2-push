@@ -34,6 +34,7 @@ from PIL import Image, ImageDraw, ImageFilter
 parser = argparse.ArgumentParser()
 parser.add_argument("--out", default="videos/paper/go2_push_v3.mp4")
 parser.add_argument("--isaac", default="videos/paper/isaac_3n_plain.mp4")
+parser.add_argument("--task_clip", default="videos/paper/isaac_fixed_23.mp4", help="Isaac push shown in the task scene.")
 parser.add_argument("--isaac_eps", default="videos/paper/isaac_3n_fixed.mp4",
                     help="Labelled Isaac episodes (box 23 and box 52, rendered with the box-size fix); skipped if missing.")
 parser.add_argument("--mujoco", default="videos/paper/mj/recta.mp4")
@@ -48,14 +49,27 @@ GOAL_C = (0, 122, 94)  # goal
 NEG = (150, 40, 40)  # penalties
 BOX_E, BOX_F, BOX_D = (40, 40, 40), (200, 200, 200), (238, 238, 238)  # box edge, fill when seen, fill when estimated
 MX = 96  # left/right margin
-# Beamer look: sans text and upright sans digits, CM italic letters and symbols (\pm breaks with cmss10: avoid it)
-matplotlib.rcParams.update({"mathtext.fontset": "custom", "mathtext.rm": "cmss10", "mathtext.sf": "cmss10",
-                            "mathtext.it": "cmmi10", "mathtext.bf": "cmb10", "mathtext.cal": "cmsy10",
-                            "mathtext.tt": "cmtt10", "mathtext.fallback": "cm"})
-FONT_BODY, FONT_HEAD = "cmss10", "cmss10"  # Computer Modern Sans (Beamer), option B; see docs/figuras/tipografias_video.png for others
-_ACCENTS = {"í": r"$\mathsf{\acute{\i}}$", "é": r"$\mathsf{\acute{e}}$", "ó": r"$\mathsf{\acute{o}}$",
-            "á": r"$\mathsf{\acute{a}}$"}
+# Beamer look: Latin Modern Sans (the OpenType Computer Modern Sans) with LaTeX's optical sizes (17/12/10 pt designs),
+# and Beamer's default sans math: upright sans digits, oblique sans letters; Greek and symbols from CM.
+# Fonts from CTAN fonts/lm (GUST Font License) in ~/.local/share/fonts/latin-modern.
+LM_DIR = os.path.expanduser("~/.local/share/fonts/latin-modern")
+from matplotlib import font_manager as _fm  # noqa: E402
 
+for _f in ("lmsans10-regular", "lmsans10-oblique", "lmsans10-bold"):  # only the 10 pt design is registered (math)
+    _fm.fontManager.addfont(os.path.join(LM_DIR, _f + ".otf"))
+matplotlib.rcParams.update({"mathtext.fontset": "custom", "mathtext.rm": "Latin Modern Sans",
+                            "mathtext.sf": "Latin Modern Sans", "mathtext.it": "Latin Modern Sans:oblique",
+                            "mathtext.bf": "Latin Modern Sans:bold", "mathtext.cal": "cmsy10",
+                            "mathtext.tt": "cmtt10", "mathtext.fallback": "cm"})
+_LM = {k: _fm.FontProperties(fname=os.path.join(LM_DIR, f"lmsans{k}-regular.otf")) for k in (10, 12, 17)}
+
+
+def lm_font(px):
+    """Optical size as LaTeX would pick it for this on-screen size (px = em in pixels at 1080p)."""
+    return _LM[17] if px >= 60 else _LM[12] if px >= 38 else _LM[10]
+
+
+_ACCENTS = {}  # Latin Modern has the accented letters
 
 # ----------------------------------------------------------------------------------------------- text (Computer Modern)
 @functools.lru_cache(maxsize=16384)
@@ -66,8 +80,8 @@ def tex(s, px, color=INK, bold=False):
         s = s.replace(k, v)
     hp, base = math.ceil(1.6 * px), 1.15 * px
     fig = Figure(figsize=(1, hp / 100), dpi=100, facecolor="none")
-    t = fig.text(0, 0, s, fontsize=px * 0.72, family=[FONT_HEAD if bold else FONT_BODY, "DejaVu Serif"],
-                 color=tuple(c / 255 for c in color), va="baseline")
+    t = fig.text(0, 0, s, fontproperties=lm_font(px), fontsize=px * 0.72, color=tuple(c / 255 for c in color),
+                 va="baseline")
     from matplotlib.backends.backend_agg import FigureCanvasAgg
 
     cv = FigureCanvasAgg(fig)
@@ -531,32 +545,31 @@ PHOTO_T = 12.5  # phone-video second of the photo (robot standing behind the box
 PHOTO_PTS = dict(cam=(404, 246), box=(560, 352), lidar=(350, 186))  # points in the 848 x 478 frame
 
 
-def how_task(s, D, r, photo):
+def how_task(s, D, r, task_clip):
+    """The idea, shown in simulation: one push of the 23 cm box to a goal pose (Isaac Lab, policy 3n)."""
     im = canvas()
     header(im, r"How it works $\cdot$ 1 of 4", "The task: push a box to a goal, using only the head")
-    ph, (px, py) = fit(photo, (MX, 200, 1100, 640), sharpen=True)
-    py = 200
-    im.paste(ph, (px, py))
-    k = ph.width / photo.width
-    P = {n: (px + x * k, py + y * k) for n, (x, y) in PHOTO_PTS.items()}
-    leader(im, P["box"], (P["box"][0] - 60, P["box"][1] + 150), r"Cardboard box, $23\times23\times9$ cm, stones inside",
-           (s - 1.0) / 1.0)
-    leader(im, P["cam"], (P["cam"][0] + 140, P["cam"][1] - 170), "Camera on the head", (s - 2.2) / 1.0)
-    a = ease((s - 3.4) / 1.0)
-    if a > 0:
-        d = ImageDraw.Draw(im)
-        b0 = (P["box"][0] + 70, P["box"][1] - 30)
-        b1 = (b0[0] + (px + ph.width - 30 - b0[0]) * a, b0[1] - 40 * a)
-        arrow(d, b0, b1, fill=GOAL_C, w=5, head=22)
-        put(im, (b1[0], b1[1] - 52), r"goal, $2$ m ahead", 30, GOAL_C, True, align="right", alpha=a)
-    # right: the same push from above, replayed from the logs
-    RX, RW = 1250, W - MX - 1250
-    a = ease((s - 0.5) / 0.8)
-    panel_title(im, RX, 200, "The same push, from above")
-    tp = r["t_succ"] * ease((s - 4.0) / max(1.0, D - 5.5))
-    paste_a(im, topview(r, tp, RW, 600), (RX, 232), a)
-    put(im, (RX + RW, 196), rf"$t = {tp:.1f}$ s", 30, INK, True, align="right", alpha=a)
-    put(im, (MX, 870), "The box slides and turns, and it vanishes from the camera right when the head reaches it.", 30, INK2,
+    frames, t_goal = task_clip
+    n_play = min(len(frames) - 1, int(t_goal * 10) + 25)  # up to ~2.5 s after the goal
+    speed = n_play / 10 / max(1.0, D - 1.5)
+    k = min(n_play, int(s * speed * 10))
+    vid, _ = fit(frames[k], (MX, 200, 1120, 630), sharpen=True)
+    im.paste(vid, (MX, 200))
+    put(im, (MX, 200 + vid.height + 16), r"Simulation (Isaac Lab)", 27, INK2)
+    put(im, (MX + vid.width, 200 + vid.height + 16), rf"${speed:.1f}\times$ speed", 27, INK3, align="right")
+    x = MX + 1120 + 50
+    items = [("Box", r"cardboard, $23\times23\times9$ cm, about $1$ kg", INK),
+             ("Goal", "a position and a heading (green square)", GOAL_C),
+             ("Head only", "touching the box with legs or trunk is penalized", ACC),
+             ("Camera on the head", "the box is lost from view as the head reaches it", INK)]
+    for j, (name, what, col) in enumerate(items):
+        a = ease((s - 0.8 - 1.2 * j) / 0.7)
+        if a <= 0:
+            continue
+        y = 230 + 140 * j
+        put(im, (x, y), name, 32, col, True, alpha=a)
+        put(im, (x, y + 48), what, 26, INK2, alpha=a)
+    put(im, (MX, 905), "The box slides and turns, and it vanishes from the camera right when the head reaches it.", 30, INK2,
         alpha=ease((s - 4.5) / 0.8))
     return im
 
@@ -740,7 +753,7 @@ THEORY = [  # (equation, what it says), revealed one by one
      "Box out of view: its last pose is carried forward with the robot's own motion"),
     (r"$\mathbf{q}^\star_t = \pi_{\mathrm{loco}}(\mathbf{s}_t,\ \mathbf{c}_t), \quad \boldsymbol{\tau} = K_p(\mathbf{q}^\star - \mathbf{q}) - K_d\,\dot{\mathbf{q}}$",
      r"Locomotion policy, $50$ Hz: $12$ joint targets, turned into torques by a PD loop"),
-    (r"$J(\theta) = \mathrm{E}\left[\sum_t \gamma^t\, r_t\right] \ \rightarrow\ \max_\theta$",
+    (r"$J(\theta) = \mathrm{E}\left[\sum_t \gamma^t\, r_t\right], \quad \theta \leftarrow \theta + \alpha\, \nabla_\theta J$",
      "PPO over thousands of randomized worlds; the critic also sees the true box pose"),
 ]
 LOOP = [("Push policy", r"$\pi_\theta$"), ("Locomotion", r"$\pi_{\mathrm{loco}}$"), ("Motors", "PD"),
@@ -1006,22 +1019,22 @@ def sim_vs_real(sim, real, tp, r):
 
 # ----------------------------------------------------------------------------------------------- video plumbing
 @functools.lru_cache(maxsize=1)
-def corner_logos(h=30):
-    """Small logo strip for the bottom right corner of every frame."""
+def corner_logos(h=54):
+    """Logo strip shown at the bottom centre of every frame."""
     lgs = [lg for lg in (logo(n) for n in ("raptor", "tamiu", "itch")) if lg is not None]
     lgs = [lg.resize((round(lg.width * h / lg.height), h), Image.LANCZOS) for lg in lgs]
-    strip = Image.new("RGBA", (sum(lg.width for lg in lgs) + 18 * (len(lgs) - 1), h), (255, 255, 255, 0))
+    strip = Image.new("RGBA", (sum(lg.width for lg in lgs) + 36 * (len(lgs) - 1), h), (255, 255, 255, 0))
     x = 0
     for lg in lgs:
         strip.paste(lg, (x, 0), lg)
-        x += lg.width + 18
+        x += lg.width + 36
     return strip
 
 
 def brand(im):
     s = corner_logos()
     im = im.copy()
-    im.paste(s, (W - 28 - s.width, H - 22 - s.height), s)
+    im.paste(s, ((W - s.width) // 2, H - 16 - s.height), s)
     return im
 
 
@@ -1031,7 +1044,7 @@ class Writer:
                                     output_params=["-crf", "16", "-preset", "slow", "-tune", "film"])
         self.n = 0
 
-    brand = True  # small logos in the corner (off for the title and closing cards)
+    brand = True  # logos at the bottom centre (off for the title and closing cards)
 
     def add(self, im, secs=None, frames=1):
         a = np.asarray(brand(im) if self.brand else im)
@@ -1088,29 +1101,40 @@ def sim_frame(src, kicker, title, sub, top, bottom, speed=r"$1\times$"):
     return im
 
 
-def results_card(runs_tab):
-    """The message of the real trials, not a lab report: what was achieved and what limits it."""
+SIM2REAL = [  # policy 3n, box 23x23x9 cm (logs/3p/eval_3n_b23_*.json, logs/3q/mujoco/3n_*.ctrl.log, real trials)
+    ("Isaac Lab", "ideal box detection", "$960$", r"$99.7\%$", r"$7.6$ cm", "median"),
+    ("Isaac Lab", "tag failures measured on the robot", "$960$", r"$97.3\%$", r"$7.3$ cm", "median"),
+    ("MuJoCo", "deployment code, rendered camera", "$4$", "$4/4$", r"$2.6$ to $9.9$ cm", "ground truth"),
+    ("Real Go2", "seven trials in a row", "$7$", "$7/7$", r"$7$ cm", "mean, estimated"),
+]
+
+
+def results_card(runs_tab=None):
+    """From simulation to the robot: the same policy at every step, one row each."""
     im = canvas()
     d = ImageDraw.Draw(im)
-    header(im, "Real robot", "Seven pushes in a row, seven times at the goal",
-           r"The policies trained in simulation run unchanged on the robot $\cdot$ box $23\times23\times9$ cm, goal $2$ m away")
-    times = [float(re.sub(r"[^\d.]", "", row[2])) for row in runs_tab]
-    errs = [float(re.sub(r"[^\d.]", "", row[3])) for row in runs_tab]
-    tiles = [(f"${len(runs_tab)}/{len(runs_tab)}$", "pushes reach the goal"),
-             (f"${float(np.median(times)):.0f}$ s", "typical push, start to goal"),
-             (f"${float(np.mean(errs)):.0f}$ cm", "mean final error (estimated)"),
-             ("$0$", "falls, no fine-tuning")]
-    tw, x, y = (W - 2 * MX - 3 * 48) / 4, MX, 300
-    for big, small in tiles:
-        d.line([(x, y), (x + tw, y)], fill=INK, width=2)
-        put(im, (x, y + 40), big, 96, INK, True)
-        put(im, (x, y + 170), small, 30, INK2)
-        x += tw + 48
-    yy = 640
-    for ln in [r"Pushing works without seeing the box: the camera loses it under the head, and the robot keeps it on course from memory.",
-               r"Most of the remaining error is where the robot starts: $1^\circ$ of heading at the start moves the goal $3.5$ cm."]:
-        put(im, (MX, yy), ln, 31, INK2)
-        yy += 62
+    header(im, "Simulation to reality", "The same policy, from training to the robot",
+           r"Push policy $\cdot$ box $23\times23\times9$ cm $\cdot$ nothing retuned between rows")
+    cols = [MX, 820, 1110, 1380]
+    y0, rh = 250, 128
+    for x, t in zip(cols, ("Where", "Trials", "Success", "Final error")):
+        put(im, (x, y0), t.upper(), 24, INK3)
+    d.line([(MX, y0 + 44), (W - MX, y0 + 44)], fill=INK, width=2)
+    for k, (where, how, n, succ, err, note) in enumerate(SIM2REAL):
+        y = y0 + 64 + k * rh
+        if where == "Real Go2":
+            d.rectangle([MX - 16, y - 14, W - MX + 16, y + rh - 22], fill=ACC_BG)
+        put(im, (cols[0], y), where, 40, ACC if where == "Real Go2" else INK, True)
+        put(im, (cols[0], y + 54), how, 26, INK2)
+        put(im, (cols[1], y + 4), n, 40, INK)
+        put(im, (cols[2], y + 4), succ, 40, INK, True)
+        put(im, (cols[3], y + 4), err, 40, INK)
+        put(im, (cols[3], y + 54), note, 26, INK2)
+        if k < len(SIM2REAL) - 1:
+            d.line([(MX, y + rh - 30), (W - MX, y + rh - 30)], fill=RULE, width=1)
+    yb = y0 + 64 + len(SIM2REAL) * rh + 10
+    put(im, (MX, yb), r"Isaac Lab: random starts $0.8$ to $3$ m from the goal, box mass $0.5$ to $1.5$ kg, no falls. "
+        r"MuJoCo: straight, rotated box, offset box, goal to the side.", 26, INK2)
     return im
 
 
@@ -1155,17 +1179,46 @@ TITLE = "Pushing Boxes with the Head"
 SUBTITLE = "Hierarchical reinforcement learning on a quadruped, from simulation to the real robot"
 
 
-def intro_card():
+def cover_crop(img, w, h, c=None, zoom=1.0):
+    """Crop img to w x h (cover fit), centred on c (pixels of img) when given."""
+    r = max(w / img.width, h / img.height) * zoom
+    im = img.resize((round(img.width * r), round(img.height * r)), Image.LANCZOS)
+    cx, cy = (c[0] * r, c[1] * r) if c else (im.width / 2, im.height / 2)
+    x = int(min(max(cx - w / 2, 0), im.width - w))
+    y = int(min(max(cy - h / 2, 0), im.height - h))
+    return im.crop((x, y, x + w, y + h))
+
+
+def intro_card(shots=None):
+    """Title text on the left; on the right, the same push in Isaac Lab, MuJoCo and on the real Go2."""
     im = canvas()
     d = ImageDraw.Draw(im)
-    x = 200
-    put(im, (x, 228), TITLE, 88, INK, True)
-    put(im, (x, 346), SUBTITLE, 36, INK2)
-    authors_line(im, x, 480, 42)
-    logo_row(im, x, 620)
-    d.line([(x, 880), (W - 200, 880)], fill=RULE, width=1)
-    put(im, (x, 898), r"December 2026", 24, INK3)
+    x = 120
+    put(im, (x, 250), "Pushing Boxes", 92, INK, True)
+    put(im, (x, 356), "with the Head", 92, INK, True)
+    put(im, (x, 492), "Hierarchical reinforcement learning on a quadruped,", 34, INK2)
+    put(im, (x, 538), "from simulation to the real robot", 34, INK2)
+    authors_line(im, x, 650, 36)
+    logo_row(im, x, 760, h=88)
+    if shots:
+        sx, sw, sh, g = 1130, 690, 300, 36
+        y = (H - 3 * sh - 2 * g) // 2
+        for k, (img, lab) in enumerate(shots):
+            yy = y + k * (sh + g)
+            im.paste(img.resize((sw, sh), Image.LANCZOS) if img.size != (sw, sh) else img, (sx, yy))
+            put(im, (sx - 20, yy + sh // 2 - 18), lab, 28, INK2, align="right")
     return im
+
+
+def cover_shots(photo):
+    """Isaac Lab, MuJoCo and real frames for the title card."""
+    sw, sh = 690, 300
+    isaac = Image.fromarray(imageio.get_reader(args.task_clip).get_data(110))
+    mj = Image.fromarray(imageio.get_reader(args.mujoco).get_data(int((MJ_PUSH + 1.8) * 25)))
+    bx, by = PHOTO_PTS["box"]
+    cx, cy = PHOTO_PTS["cam"]
+    return [(cover_crop(isaac, sw, sh, None, 1.25), "Isaac Lab"), (cover_crop(mj, sw, sh, None, 1.0), "MuJoCo"),
+            (cover_crop(photo, sw, sh, ((bx + cx) / 2 - 40, (by + cy) / 2), 1.1), "Real Go2")]
 
 
 def end_card():
@@ -1253,7 +1306,10 @@ def how_assets(r):
     from PIL import ImageOps
 
     robot = ImageOps.exif_transpose(Image.open(ROBOT_PHOTO)).resize((2040, 1536), Image.LANCZOS)
-    return frames, photo, isaac, robot
+    tc = os.path.splitext(args.task_clip)[0]
+    task = ([Image.fromarray(f) for i, f in enumerate(imageio.get_reader(args.task_clip)) if i >= 2],  # frame 0-1: empty scene
+            json.load(open(tc + ".json"))["episodes"][0]["t_goal"])
+    return frames, (photo, task), isaac, robot
 
 
 SCENES = [("robot", robot_scene), ("how1", how_task), ("how2", how_sense), ("how3", how_policies), ("theory", theory_scene),
@@ -1264,7 +1320,7 @@ def scene(fn, s, D, r, frames, photo, isaac, robot):
     if fn is robot_scene:
         return robot_scene(s, D, robot)
     if fn is how_task:
-        return how_task(s, D, r, photo)
+        return how_task(s, D, r, photo[1])
     if fn is how_sense:
         return how_sense(s, D, r)
     if fn is how_policies:
@@ -1279,7 +1335,7 @@ def main():
     runs = [load_run(dict(r)) for r in RUNS]
     hr = runs[HOW]
     frames, photo, isaac, robot = how_assets(hr)
-    intro = intro_card()
+    intro = intro_card(cover_shots(photo[0]))
     dur = json.load(open(os.path.join(args.narration, "durations.json")))
     if args.preview:
         base = os.path.splitext(args.out)[0]
@@ -1388,22 +1444,6 @@ def main():
                          "Top left: rendered camera image with the AprilTag detections", None)
         wr.add(last)
     say.hold_until_done(last, 0.3)
-    # sim and real side by side
-    simc = Clip(args.mujoco, 0, MJ_PUSH - 1.0)
-    L = max(10.0, dur.get("simreal", 8.0) + 1.5)
-    reals = [(ts, f) for ts, f in video_frames(hr["video"]) if hr["T_PUSH"] - 1.2 <= ts <= hr["T_PUSH"] + L]
-    first = True
-    for i in range(round(L * FPS)):
-        tp = -1.0 + i / FPS
-        rf_ = min(reals, key=lambda x: abs(x[0] - (hr["T_PUSH"] + tp)))[1]
-        fr = sim_vs_real(simc.next(), rf_, tp, hr)
-        if first:
-            wr.fade(last, fr, 0.5)
-            say("simreal", 0.2)
-            first = False
-        wr.add(fr)
-        last = fr
-    say.hold_until_done(last, 0.3)
     # 3. real
     sec3 = section_card("03", "Real robot", r"Unitree Go2 EDU $\cdot$ policies on the onboard Jetson $\cdot$ no fine-tuning")
     wr.fade(last, sec3)
@@ -1432,6 +1472,22 @@ def main():
             last = fr
         wr.add(last, 0.5)
         say.hold_until_done(last, 0.3)
+    # sim and real side by side, after the real trials (they come first)
+    simc = Clip(args.mujoco, 0, MJ_PUSH - 1.0)
+    L = max(10.0, dur.get("simreal", 8.0) + 1.5)
+    reals = [(ts, f) for ts, f in video_frames(hr["video"]) if hr["T_PUSH"] - 1.2 <= ts <= hr["T_PUSH"] + L]
+    first = True
+    for i in range(round(L * FPS)):
+        tp = -1.0 + i / FPS
+        rf_ = min(reals, key=lambda x: abs(x[0] - (hr["T_PUSH"] + tp)))[1]
+        fr = sim_vs_real(simc.next(), rf_, tp, hr)
+        if first:
+            wr.fade(last, fr, 0.5)
+            say("simreal", 0.2)
+            first = False
+        wr.add(fr)
+        last = fr
+    say.hold_until_done(last, 0.3)
     res = results_card(TABLE)
     wr.fade(last, res)
     say("results", 0.5)

@@ -3,11 +3,12 @@
 
 """Goal footprint in a hand-held phone video of a real push, for the paper video.
 
-1. Anchor frame (after the push, box at rest, robot backed off): camera pose from the box lid tags (solvePnP, all
-   visible corner tags at once, focal length assumed). The logged box pose at that time ties the camera to the start
-   frame of the push, so the goal footprint on the floor can be projected.
-2. Every other frame: floor homography to the anchor from ORB matches (the phone moves), applied to that footprint.
-
+1. Anchor frame (after the push, box at rest, robot backed off): the tag corner order (rotation) from the box lid tags
+   (solvePnP, all visible corner tags at once, focal length assumed).
+2. Every frame with >= 2 lid tags: camera pose from the tags; the logged box pose at that time ties the camera to the
+   start frame of the push, so the goal footprint on the floor is projected. Only while the box pose is measured (box at
+   rest, or seen by the robot camera); kept-from-memory estimates moved the goal. Gaps up to 5 s are interpolated.
+   (Floor homographies were tried first: they latched onto the walls and onto the robot backing off.)
 Writes <video>.goal.json: {"frames": [[[u, v] x 4] or null per frame], "anchor": frame index}. Needs OpenCV with aruco:
 
 .. code-block:: bash
@@ -90,24 +91,63 @@ foot = [(gx + math.cos(gyaw) * a - math.sin(gyaw) * b, gy + math.sin(gyaw) * a +
         for a, b in ((hb, hb), (-hb, hb), (-hb, -hb), (hb, -hb))]
 poly_anchor = cv2.projectPoints(np.array(foot), rv, tv, K, None)[0].reshape(-1, 2)
 
-# 2. other frames: homography to the anchor from ORB matches
-orb = cv2.ORB_create(3000)
-bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-ka, da = orb.detectAndCompute(frames[k_anchor], None)
-out, H_prev = [], None
+# 2. every frame: camera pose from the lid tags (>= 2 tags) and the logged box pose at that time (box at rest before
+# the push and after the goal; estimated in between), so the goal stays fixed on the floor without feature tracking
+# (homographies latched onto the walls and onto the robot backing off). Short gaps are interpolated.
+lt = np.asarray(p["t"], float)
+seen = np.asarray(p["seen"], bool)
+be = np.asarray(p["box_est"], float)
+
+
+def box_at(tl):
+    if tl <= lt[0]:
+        return be[0]
+    if tl >= lt[-1]:
+        return be[-1]
+    return np.array([np.interp(tl, lt, be[:, 0]), np.interp(tl, lt, be[:, 1]),
+                     np.interp(tl, lt, np.unwrap(be[:, 2]))])
+
+
+def goal_foot(bpose):
+    bx, by, byaw = bpose
+    c, s = math.cos(-byaw), math.sin(-byaw)
+    gx, gy = c * (GOAL[0] - bx) - s * (GOAL[1] - by), s * (GOAL[0] - bx) + c * (GOAL[1] - by)
+    gyaw = GOAL[2] - byaw
+    return np.array([(gx + math.cos(gyaw) * a - math.sin(gyaw) * b, gy + math.sin(gyaw) * a + math.cos(gyaw) * b, 0.0)
+                     for a, b in ((hb, hb), (-hb, hb), (-hb, -hb), (hb, -hb))])
+
+
+out = [None] * len(frames)
 for k, g in enumerate(frames):
-    kp, dsc = orb.detectAndCompute(g, None)
-    H = None
-    if dsc is not None and len(kp) > 50:
-        m = sorted(bf.match(da, dsc), key=lambda x: x.distance)[:600]
-        if len(m) > 40:
-            src = np.float32([ka[x.queryIdx].pt for x in m])
-            dst = np.float32([kp[x.trainIdx].pt for x in m])
-            H, inl = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
-            if H is None or inl.sum() < 40:
-                H = None
-    H = H if H is not None else H_prev
-    H_prev = H
-    out.append(None if H is None else cv2.perspectiveTransform(poly_anchor.reshape(-1, 1, 2), H).reshape(-1, 2).tolist())
+    c, ids, _ = det.detectMarkers(g)
+    if ids is None:
+        continue
+    tg = [(int(i), cc.reshape(4, 2)) for cc, i in zip(c, ids.ravel()) if int(i) in centres]
+    if len(tg) < 2:
+        continue
+    obj = np.array([q for tid, _ in tg for q in obj_corners(tid, rot)], dtype=np.float64)
+    img = np.array([q for _, cc in tg for q in cc], dtype=np.float64)
+    ok, rvk, tvk = cv2.solvePnP(obj, img, K, None, flags=cv2.SOLVEPNP_SQPNP)
+    e = np.linalg.norm(cv2.projectPoints(obj, rvk, tvk, K, None)[0].reshape(-1, 2) - img, axis=1).mean()
+    if not ok or e > 3.0:
+        continue
+    tl = pts[k] - t_push
+    i = min(int(np.searchsorted(lt, tl)), len(lt) - 1)
+    if 0.5 < tl < lt[-1] and not (seen[max(0, i - 1)] and seen[i]):
+        continue  # box pose not measured by the robot at that moment (kept from memory): unreliable here
+    out[k] = cv2.projectPoints(goal_foot(box_at(pts[k] - t_push)), rvk, tvk, K, None)[0].reshape(-1, 2)
+valid = [k for k, o in enumerate(out) if o is not None]
+print(f"[GOAL] pose from the tags in {len(valid)}/{len(frames)} frames")
+for a, b in zip(valid[:-1], valid[1:]):
+    if 1 < b - a and pts[b] - pts[a] < 5.0:  # the phone moves little over a gap; longer gaps: no mark
+        for k in range(a + 1, b):
+            u = (pts[k] - pts[a]) / (pts[b] - pts[a])
+            out[k] = (1 - u) * out[a] + u * out[b]
+# light temporal smoothing (median of +-3 frames): hand-held shake stays, matching jitter goes
+sm = []
+for k in range(len(out)):
+    win = [o for o in out[max(0, k - 3):k + 4] if o is not None]
+    sm.append(None if out[k] is None else np.median(np.stack(win), axis=0).tolist())
+out = sm
 json.dump(dict(frames=out, anchor=k_anchor, size=[w, h]), open(os.path.splitext(video)[0] + ".goal.json", "w"))
 print(f"[GOAL] {sum(o is not None for o in out)}/{len(out)} frames with a footprint")
