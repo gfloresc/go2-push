@@ -1,0 +1,37 @@
+[
+ {
+  "file": "realsense_d435.jpg",
+  "title": "Intel Realsense depth camera D435.jpg",
+  "license": "CC BY-SA 4.0",
+  "artist": "<a href=\"//commons.wikimedia.org/wiki/User:Auledas\" title=\"User:Auledas\">Marc Auledas</a>",
+  "page": "https://commons.wikimedia.org/wiki/File:Intel_Realsense_depth_camera_D435.jpg"
+ },
+ {
+  "file": "livox.jpg",
+  "title": "Livox Mid-40, Livox Horizon, and Livox Tele-15.jpg",
+  "license": "CC BY-SA 4.0",
+  "artist": "<a href=\"//commons.wikimedia.org/wiki/User:Dllu\" title=\"User:Dllu\">Dllu</a>",
+  "page": "https://commons.wikimedia.org/wiki/File:Livox_Mid-40,_Livox_Horizon,_and_Livox_Tele-15.jpg"
+ },
+ {
+  "file": "jetson_orin_agx.png",
+  "title": "NVidia Jetson Orin AGX.png",
+  "license": "CC BY 4.0",
+  "artist": "<a href=\"//commons.wikimedia.org/wiki/User:Auledas\" title=\"User:Auledas\">Auledas</a>",
+  "page": "https://commons.wikimedia.org/wiki/File:NVidia_Jetson_Orin_AGX.png"
+ },
+ {
+  "file": "jetson_orin_nx.jpg",
+  "title": "Nvidia Jetson Orin NX on a motherboard Computex 2025.jpg",
+  "license": "CC BY 4.0",
+  "artist": "<a href=\"//commons.wikimedia.org/wiki/User:4300streetcar\" title=\"User:4300streetcar\">4300streetcar</a>",
+  "page": "https://commons.wikimedia.org/wiki/File:Nvidia_Jetson_Orin_NX_on_a_motherboard_Computex_2025.jpg"
+ },
+ {
+  "file": "lidar_cloud.png",
+  "title": "Ouster OS1-64 lidar point cloud of intersection of Folsom and Dore St, San Francisco.png",
+  "license": "CC BY 4.0",
+  "artist": "<a href=\"//commons.wikimedia.org/wiki/User:Dllu\" title=\"User:Dllu\">Daniel L. Lu</a>",
+  "page": "https://commons.wikimedia.org/wiki/File:Ouster_OS1-64_lidar_point_cloud_of_intersection_of_Folsom_and_Dore_St,_San_Francisco.png"
+ }
+]

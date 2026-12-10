@@ -1,0 +1,249 @@
+1
+00:00:00,400 --> 00:00:05,600
+Legged robots can walk almost anywhere, but
+moving objects usually needs an arm.
+
+2
+00:00:05,600 --> 00:00:09,500
+Here, a quadruped moves a box to a goal
+using only its head.
+
+3
+00:00:10,300 --> 00:00:12,772
+The problem is that pushing is unstable:
+
+4
+00:00:12,772 --> 00:00:17,346
+the box slides and spins with every contact,
+and when the head touches it,
+
+5
+00:00:17,346 --> 00:00:19,262
+the box leaves the camera view.
+
+6
+00:00:19,262 --> 00:00:22,847
+Our approach splits the problem into two
+learned policies:
+
+7
+00:00:22,847 --> 00:00:25,814
+one decides how the body moves, the other
+walks.
+
+8
+00:00:25,814 --> 00:00:30,574
+Both are trained only in simulation and run
+on the real robot without tuning.
+
+9
+00:00:30,574 --> 00:00:34,035
+This helps robots without arms move boxes in
+warehouses,
+
+10
+00:00:34,035 --> 00:00:38,300
+clear obstacles from their path, and work in
+homes or disaster sites.
+
+11
+00:00:39,100 --> 00:00:43,236
+This is the setup we used in every real
+experiment: a Unitree Go2,
+
+12
+00:00:43,236 --> 00:00:45,805
+with a camera that reads tags on the box,
+
+13
+00:00:45,805 --> 00:00:48,500
+and a LiDAR that tracks where the robot is.
+
+14
+00:00:49,300 --> 00:00:53,858
+The task is set up in simulation: a box, a
+goal with a position and a heading,
+
+15
+00:00:53,858 --> 00:00:55,961
+and only the head may touch the box.
+
+16
+00:00:55,961 --> 00:00:59,000
+Touching it with the legs or the trunk is
+penalized.
+
+17
+00:00:59,800 --> 00:01:02,154
+The push policy is a neural network.
+
+18
+00:01:02,154 --> 00:01:06,404
+It reads where the box and the goal are, and
+how the robot moves;
+
+19
+00:01:06,404 --> 00:01:09,869
+if the box is lost, its last pose is carried
+forward.
+
+20
+00:01:09,869 --> 00:01:13,858
+Below it, the locomotion policy outputs
+twelve joint targets.
+
+21
+00:01:13,858 --> 00:01:16,800
+Both are trained with PPO to maximize
+reward.
+
+22
+00:01:17,600 --> 00:01:20,374
+Both policies are learned by trial and
+error.
+
+23
+00:01:20,374 --> 00:01:25,181
+The reward pays for moving the box toward
+the goal and keeping it on the head,
+
+24
+00:01:25,181 --> 00:01:28,017
+and penalizes body contact and jerky
+commands.
+
+25
+00:01:28,017 --> 00:01:31,900
+Box size, mass, friction and sensor noise
+change every episode.
+
+26
+00:01:32,700 --> 00:01:37,900
+Training runs in Isaac Lab, with two
+thousand robots in parallel, in two stages.
+
+27
+00:01:38,300 --> 00:01:44,382
+Then, with locomotion frozen, the push
+policy learns to move boxes of random size,
+
+28
+00:01:44,382 --> 00:01:47,200
+mass and friction, from random starts.
+
+29
+00:01:48,000 --> 00:01:50,881
+On the real robot, trained only in
+simulation,
+
+30
+00:01:50,881 --> 00:01:53,449
+it pushes the box two meters to the goal.
+
+31
+00:01:53,449 --> 00:01:58,585
+The camera reads the tags, and the policy
+keeps the box in front of its head until
+
+32
+00:01:58,585 --> 00:01:59,900
+it stops at the goal.
+
+33
+00:02:00,600 --> 00:02:02,720
+The same code also runs in MuJoCo,
+
+34
+00:02:02,720 --> 00:02:06,088
+with rendered camera images and the same tag
+detector.
+
+35
+00:02:06,088 --> 00:02:09,892
+Next to another real push, the strategy is
+the same: line up,
+
+36
+00:02:09,892 --> 00:02:12,200
+center the box on the head, and push.
+
+37
+00:02:13,700 --> 00:02:19,224
+In numbers: over ninety-seven percent of
+nine hundred sixty Isaac Lab trials,
+
+38
+00:02:19,224 --> 00:02:23,600
+four of four in MuJoCo, and seven of seven
+on the real robot.
+
+39
+00:02:24,400 --> 00:02:28,147
+Then, harder tests with policy 3r, retrained
+in simulation.
+
+40
+00:02:28,147 --> 00:02:33,100
+Goals are picked on a map of the room; here,
+thirty-nine degrees to the right.
+
+41
+00:02:33,500 --> 00:02:34,909
+It can start anywhere.
+
+42
+00:02:34,909 --> 00:02:38,110
+The robot finds itself on a LiDAR map of the
+room,
+
+43
+00:02:38,110 --> 00:02:41,695
+so here it starts from the other side, walks
+to the box,
+
+44
+00:02:41,695 --> 00:02:44,000
+and pushes it to a goal on the left.
+
+45
+00:02:44,500 --> 00:02:48,663
+Here the box starts out of view, with only a
+rough hint of where it is.
+
+46
+00:02:48,663 --> 00:02:52,944
+The robot turns until the camera finds the
+tags, lines up behind the box,
+
+47
+00:02:52,944 --> 00:02:55,700
+and pushes it to the goal, just as in
+training.
+
+48
+00:02:57,700 --> 00:03:02,700
+A box twice as long and heavier, with the
+same policy and nothing retuned.
+
+49
+00:03:03,400 --> 00:03:08,000
+And a wicker basket, whose size the robot
+was never told.
+
+50
+00:03:09,300 --> 00:03:13,581
+Across these harder tests, fifteen of
+eighteen trials succeeded:
+
+51
+00:03:13,581 --> 00:03:19,200
+the box ended within ten centimeters of the
+goal, as read by the robot's own camera.
+
+52
+00:03:20,700 --> 00:03:22,205
+Thank you for watching.
+
+53
+00:03:22,205 --> 00:03:24,300
+The code is available on GitHub.

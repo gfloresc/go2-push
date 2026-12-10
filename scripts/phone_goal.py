@@ -14,6 +14,8 @@ Writes <video>.goal.json: {"frames": [[[u, v] x 4] or null per frame], "anchor":
 .. code-block:: bash
 
     ~/unitree/.venv/bin/python scripts/phone_goal.py "videos_raw/WhatsApp Video ... .mp4" logs/real/E_lidar/run6 20.6
+    # big box, tags on one sheet; the goal comes from the log when it has one
+    ~/unitree/.venv/bin/python scripts/phone_goal.py "<video>.mp4" logs/real/R_3r_grande/run6 11.9 --box 0.52 0.31 0.21 --lid sheet
 """
 
 import json
@@ -32,6 +34,11 @@ GOAL = np.array([2.0, 0.0, 0.0])
 HFOV = math.radians(68.0)  # phone main camera, 16:9 crop (assumed)
 
 video, log, t_push = sys.argv[1], sys.argv[2], float(sys.argv[3])
+extra = sys.argv[4:]  # optional: --box DX DY DZ (default the small box), --lid corners|sheet (default corners)
+if "--box" in extra:
+    i = extra.index("--box")
+    BOX = tuple(float(v) for v in extra[i + 1:i + 4])
+LID = extra[extra.index("--lid") + 1] if "--lid" in extra else "corners"
 pts = json.load(open(os.path.splitext(video)[0] + ".pts.json"))
 cap = cv2.VideoCapture(video)
 frames = []
@@ -46,9 +53,11 @@ K = np.array([[fx, 0, w / 2], [0, fx, h / 2], [0, 0, 1.0]])
 
 p = np.load(log + ".push.npz", allow_pickle=True)
 t_succ = float(p["t"][-1])
+if "goal" in p:  # goal in the push start frame as the robot used it (map goals, side goals)
+    GOAL = np.asarray(p["goal"][-1], float)
 box_end = p["box_est"][-1]  # x, y, yaw in the push start frame
 det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), cv2.aruco.DetectorParameters())
-centres = lid_tags(BOX, "corners")
+centres = lid_tags(BOX, LID)
 half = CORNER_TAG / 2
 
 
@@ -86,9 +95,9 @@ bx, by, byaw = box_end
 c, s = math.cos(-byaw), math.sin(-byaw)
 gx, gy = c * (GOAL[0] - bx) - s * (GOAL[1] - by), s * (GOAL[0] - bx) + c * (GOAL[1] - by)
 gyaw = GOAL[2] - byaw
-hb = BOX[0] / 2
+hb, hw = BOX[0] / 2, BOX[1] / 2
 foot = [(gx + math.cos(gyaw) * a - math.sin(gyaw) * b, gy + math.sin(gyaw) * a + math.cos(gyaw) * b, 0.0)
-        for a, b in ((hb, hb), (-hb, hb), (-hb, -hb), (hb, -hb))]
+        for a, b in ((hb, hw), (-hb, hw), (-hb, -hw), (hb, -hw))]
 poly_anchor = cv2.projectPoints(np.array(foot), rv, tv, K, None)[0].reshape(-1, 2)
 
 # 2. every frame: camera pose from the lid tags (>= 2 tags) and the logged box pose at that time (box at rest before
@@ -114,7 +123,7 @@ def goal_foot(bpose):
     gx, gy = c * (GOAL[0] - bx) - s * (GOAL[1] - by), s * (GOAL[0] - bx) + c * (GOAL[1] - by)
     gyaw = GOAL[2] - byaw
     return np.array([(gx + math.cos(gyaw) * a - math.sin(gyaw) * b, gy + math.sin(gyaw) * a + math.cos(gyaw) * b, 0.0)
-                     for a, b in ((hb, hb), (-hb, hb), (-hb, -hb), (hb, -hb))])
+                     for a, b in ((hb, hw), (-hb, hw), (-hb, -hw), (hb, -hw))])
 
 
 out = [None] * len(frames)

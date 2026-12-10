@@ -1,0 +1,18 @@
+TÍTULO
+HeadPush: Sim-to-Real Reinforcement Learning for Animal-Inspired Quadruped Manipulation
+
+DESCRIPCIÓN
+A Unitree Go2 quadruped pushes boxes to a goal using only its head, the way an animal would, with no arm or tool.
+
+A push policy (10 Hz) chooses the body motion and a locomotion policy (50 Hz) moves the legs. Both are trained with reinforcement learning (PPO) only in simulation (Isaac Lab), checked in MuJoCo with the deployment code, and run on the real robot with no tuning. The robot uses a camera that reads AprilTags on the box and a LiDAR for localization. When the box leaves the camera view, its last pose is carried forward with odometry.
+
+Results: over 97% of 960 trials in Isaac Lab, 4/4 in MuJoCo, 7/7 on the real robot, and 15/18 in harder real tests (goals to the side, other starts, box out of view, a bigger box, a wicker basket).
+
+Gerardo Flores (RAPTOR Lab, Texas A&M International University)
+Abraham Rodríguez-Mata (Tecnológico Nacional de México / Instituto Tecnológico de Chihuahua)
+
+Image credits (Wikimedia Commons):
+- Intel RealSense D435: Marc Auledas, CC BY-SA 4.0
+- NVIDIA Jetson Orin NX: 4300streetcar, CC BY 4.0
+- LiDAR point cloud (Ouster OS1-64): Daniel L. Lu, CC BY 4.0
+Images are representative of the sensors used.
