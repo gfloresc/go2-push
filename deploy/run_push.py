@@ -73,6 +73,9 @@ def main():
     p.add_argument("--goal_map", type=float, nargs=3, default=None, metavar=("X", "Y", "YAW"),
                    help="goal in the room map (needs --lio and the bridge started with ROOM_MAP): the robot relocalizes "
                         "when the policy starts, so it can start anywhere")
+    p.add_argument("--box_start", type=float, nargs=2, default=None, metavar=("FWD", "LEFT"),
+                   help="box not seen at A: start from this box position in the robot frame [m] (as in training, where an "
+                        "out-of-view box starts with its true pose in the policy memory, marked unseen); the tags take over")
     p.add_argument("--keep_box_yaw", action="store_true",
                    help="position only: the goal yaw given to the policy is always the box's current yaw")
     p.add_argument("--max_vy", type=float, default=None, help="limit the lateral speed the push policy asks for [m/s]")
@@ -100,7 +103,7 @@ def main():
     p.add_argument("--home_tag", type=float, nargs=3, default=(1.2, -0.5, 0.0), metavar=("X", "Y", "YAW"),
                    help="HOME floor tag in the goal frame (yaw of its caption side); sets the odometry before pushing")
     p.add_argument("--cam_tilt", type=float, default=None, help="RealSense tilt [deg] (default go2_deploy.tags.CAM_TILT)")
-    p.add_argument("--lid", choices=("center", "corners"), default="center", help="lid tags (go2_deploy.tags.lid_tags)")
+    p.add_argument("--lid", choices=("center", "corners", "sheet"), default="center", help="lid tags (go2_deploy.tags.lid_tags)")
     p.add_argument("--max_looks", type=int, default=2, help="push-and-look: at most this many back-offs to see the box again")
     p.add_argument("--look_near", type=float, default=0.25, help="first look when the box is believed this close to the goal [m]")
     p.add_argument("--look_blind", type=float, default=1.0, help="... and has not been seen for this long [s]")
@@ -176,6 +179,7 @@ def main():
     box_tag_meas = None  # (x, y, yaw) of the box in the odometry frame from this step's detection
     tag_meas_last = None  # the latest detection of the box tag, for the success check
     tag_recent = []  # (time, x, y, yaw) of the last box tag readings: success needs --done_readings in a row at the goal
+    reloc_shown = False  # --goal_map: relocalization result printed while standing
     try:
         while True:
             now = time.monotonic()
@@ -189,12 +193,32 @@ def main():
                     ctrl.lie_down()
                 elif edge["start"] and ctrl.mode == PASSIVE:
                     ctrl.set_mode(STAND)
+                elif edge["A"] and ctrl.mode == STAND and ctrl.stand_done() and args.goal_map is not None and lio_rx.reloc() is None:
+                    # A before the standing relocalization ended: ignored. Pressed early, the scan matching overlapped the
+                    # push start and slowed the tag detector (real runs 2026-12-09: wz up to 2 rad/s, box seen 70 %)
+                    print("[RUN] A ignored: still relocalizing in the room map, press A again in a moment", flush=True)
                 elif edge["A"] and ctrl.mode == STAND and ctrl.stand_done():
                     ctrl.set_mode(POLICY)
                     t_policy = now
             elif ctrl.mode == STAND and ctrl.stand_done():
                 ctrl.set_mode(POLICY)
                 t_policy = now
+            if args.goal_map is not None and ctrl.mode == STAND and ctrl.stand_done():
+                # relocalize standing still, before A: the scan matching loads the Jetson for ~1 s, and done at A it
+                # cost the tag detector 15 -> 12 fps in the first seconds of the push (real runs, 2026-12-09)
+                if not lio_rx.reloc_asked:
+                    lio_rx.request_reloc()
+                    print("[RUN] relocalizing in the room map (standing, before A)...", flush=True)
+                elif lio_rx.reloc() is not None and not reloc_shown:
+                    reloc_shown, a_ = True, lio_rx.reloc()
+                    if "error" in a_:
+                        print(f"[RUN] relocalization failed: {a_['error']}", flush=True)
+                    else:
+                        b_ = lio_rx.body_map_pose(a_)
+                        g_ = map_goal_to_frame(np.array(args.goal_map), b_)
+                        print(f"[RUN] standing at ({b_[0]:.2f}, {b_[1]:.2f}, {math.degrees(b_[2]):.0f} deg) in the map, "
+                              f"score {a_['score']:.2f}: goal {math.hypot(g_[0], g_[1]):.2f} m away, "
+                              f"{math.degrees(math.atan2(g_[1], g_[0])):+.0f} deg", flush=True)
             if ctrl.mode == DAMP:
                 result = "damped: " + ctrl.reason
                 break
@@ -321,6 +345,12 @@ def main():
                         ready = False
                 if t_push is None and ready and now - t_policy > 1.0:  # settle on the nominal posture first
                     t_push = now
+                    if args.box_start is not None and push.last_seen is None and box_tag_meas is None:
+                        c_r, s_r = math.cos(robot_yaw), math.sin(robot_yaw)
+                        fx, ly = args.box_start
+                        push.last_seen = np.array([robot_xy[0] + c_r * fx - s_r * ly, robot_xy[1] + s_r * fx + c_r * ly, robot_yaw])
+                        box_est = push.last_seen.copy()
+                        print(f"[RUN] box not seen: starting from --box_start ({fx:.2f}, {ly:.2f}) in the robot frame", flush=True)
                     if args.goal_map is not None:
                         body = lio_rx.body_map_pose(ans)
                         goal[:] = map_goal_to_frame(np.array(args.goal_map), body)

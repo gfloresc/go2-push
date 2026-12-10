@@ -25,6 +25,7 @@ BOX_TAGS = {0: (0.52, 0.31, 0.21), 1: (0.23, 0.23, 0.09),  # tag id -> box size
 # centre tag while pushing; one of the far corners stays in view (MuJoCo logs: 73-77% of the covered time vs 9-19%).
 # Tag ids base + 0..3 at box-frame corners (+x +y), (+x -y), (-x +y), (-x -y); x = push direction, y = left.
 CORNER_TAG, CORNER_INSET = 0.08, 0.052
+SHEET_TAG_OFFSET = (0.085, 0.053)  # "sheet" layout: tag centres at (+-x, +-y) from the lid centre [m]
 CORNER_BASE = {0: 20, 1: 10, 4: 30, 5: 40, 6: 50}  # centre tag id of the box -> first corner tag id
 TAG_SIZE.update({b + k: CORNER_TAG for b in CORNER_BASE.values() for k in range(4)})
 
@@ -40,6 +41,11 @@ def lid_tags(size, layout="center"):
         return None
     if layout == "center":
         return {centre: (0.0, 0.0)}
+    if layout == "sheet":
+        # the four corner tags printed on one letter sheet taped at the lid centre, its long side along the box x
+        # (docs/apriltags/imprimir_hoja.py): for lids too big to tape single tags at their corners
+        sx, sy = SHEET_TAG_OFFSET
+        return {CORNER_BASE[centre] + k: (a * sx, b * sy) for k, (a, b) in enumerate(((1, 1), (1, -1), (-1, 1), (-1, -1)))}
     ox, oy = max(size[0] / 2 - CORNER_INSET, 0.0), max(size[1] / 2 - CORNER_INSET, 0.0)
     out = {CORNER_BASE[centre] + k: (sx * ox, sy * oy) for k, (sx, sy) in enumerate(((1, 1), (1, -1), (-1, 1), (-1, -1)))}
     if ox - CORNER_TAG / 2 - 0.01 > TAG_SIZE[centre] / 2 + 0.02:  # the centre sheet fits between the corner sheets

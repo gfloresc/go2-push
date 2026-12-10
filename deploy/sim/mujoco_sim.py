@@ -334,7 +334,7 @@ def main():
     p.add_argument("--box", type=float, nargs=4, default=None, metavar=("DX", "DY", "DZ", "MASS"))
     p.add_argument("--box_xy", type=float, nargs=2, default=(0.8, 0.0))
     p.add_argument("--box_yaw", type=float, default=0.0)
-    p.add_argument("--lid", choices=("center", "corners"), default="center", help="lid tags (go2_deploy.tags.lid_tags)")
+    p.add_argument("--lid", choices=("center", "corners", "sheet"), default="center", help="lid tags (go2_deploy.tags.lid_tags)")
     p.add_argument("--box_friction", type=float, default=0.5)
     p.add_argument("--goal", type=float, nargs=3, default=(2.5, 0.5, 0.0), metavar=("X", "Y", "YAW"))
     p.add_argument("--robot_pose", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("X", "Y", "YAW_DEG"))

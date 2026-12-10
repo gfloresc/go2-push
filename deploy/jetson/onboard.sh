@@ -17,6 +17,12 @@ halt() {  # stop the loop, then the push program (SIGINT: damps and saves its lo
 export PY=$HOME/go2push/venv/bin/python LD_LIBRARY_PATH=/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 case "$1" in
   start)
+    # all 8 cores (nvpmodel 25W): in the 15W mode only 4 are online, tag detection falls to ~10 fps and pushes fail
+    CORES=$(nproc)
+    if [ "$CORES" -lt 8 ]; then
+      echo "only $CORES CPU cores online: run 'sudo nvpmodel -m 3' (25W, 8 cores; persists) and start again"; exit 1
+    fi
+    echo "CPU: $CORES cores online, $(nvpmodel -q 2>/dev/null | grep -o 'NV Power Mode: .*')"
     NAME=$2; shift 2; OUT=$HOME/go2push/repo/logs/$NAME; mkdir -p "$OUT"
     halt
     setsid nohup "$PY" -u tag_bridge.py --local /dev/video4 --fps 15 --threads 4 --refine subpix --exposure ${EXPOSURE:-50} --gain ${GAIN:-128} ${RECORD:+--record "$OUT/camera"} \
